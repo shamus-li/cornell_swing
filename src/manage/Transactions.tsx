@@ -61,7 +61,7 @@ function EventCell({ item, options, onLink }: { item: Transaction; options: Even
         ? <Button type="button" variant="ghost" size="sm" className="finance-event-edit w-(--button-small-height) px-0 text-muted-foreground" aria-label={`Change event for ${item.description}`}><Pencil aria-hidden="true" /></Button>
         : <Button type="button" variant="ghost" size="sm" className="finance-event-edit text-muted-foreground" aria-label={`Add event for ${item.description}`}>Add event</Button>} />
       <ComboboxContent className="w-[26rem] data-[side=top]:h-74">{/* Opening upward, a fixed height keeps the search field still as the list shrinks. */}
-        <ComboboxInput showTrigger={false} aria-label="Search events" placeholder="Search events" />
+        <ComboboxInput aria-label="Search events" placeholder="Search events" />
         <ComboboxEmpty>No events match.</ComboboxEmpty>
         <ComboboxList>{(option: EventOption) => <ComboboxItem key={option.id} value={option}>{optionLabel(option)}</ComboboxItem>}</ComboboxList>
       </ComboboxContent>

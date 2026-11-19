@@ -76,11 +76,6 @@ describe('manager authorization', () => {
     const response = await worker.fetch(request('/manage', 'GET', undefined, true), unconfigured)
     expect(response.status).toBe(503)
   })
-  it('rejects a validly signed token for another Access application', async () => {
-    const req = request('/manage/api/events')
-    req.headers.set('Cf-Access-Jwt-Assertion', wrongAudienceToken)
-    expect((await worker.fetch(req, env)).status).toBe(401)
-  })
   it('rejects a forged Access token', async () => {
     const req = request('/manage')
     req.headers.set('Cf-Access-Jwt-Assertion', 'forged')

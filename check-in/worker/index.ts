@@ -449,10 +449,11 @@ async function syncAttendance(env: Env, accessToken: string, storage: DurableObj
   const fingerprint = (row: CheckinRow) => checkinFingerprint(row, eventIds.get(row)!)
 
   // An event needs syncing when any of its rows was added, edited, or deleted since the last run.
+  // Rows with no event, whose timestamp isn't a date, are checked every run so they're reported until fixed.
   const currentFingerprints = new Set(rows.map(fingerprint))
   const changedEvents = new Set<string>()
   for (const row of rows) {
-    if (!previousFingerprints?.has(fingerprint(row)) && eventIds.get(row)) changedEvents.add(eventIds.get(row)!)
+    if (!eventIds.get(row) || !previousFingerprints?.has(fingerprint(row))) changedEvents.add(eventIds.get(row)!)
   }
   for (const previous of previousFingerprints ?? []) {
     const eventId = currentFingerprints.has(previous) ? null : fingerprintEvent(previous)

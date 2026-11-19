@@ -429,7 +429,18 @@ export default function App() {
     )
   }
 
-  if (!choices) return null
+  if (!choices) {
+    return (
+      <div className="mx-auto min-h-svh w-full max-w-[620px] px-5 pb-12">
+        <header className="flex h-16 items-center">
+          <SiteBrand link={false} />
+        </header>
+        <main className="pt-12">
+          <p className="text-base text-muted-foreground" role="status">Loading today's events…</p>
+        </main>
+      </div>
+    )
+  }
 
   if (severalEvents && !eventId) {
     return (
@@ -512,7 +523,6 @@ export default function App() {
                   }}
                   data-1p-ignore
                   required
-                  showTrigger={false}
                   autoFocus
                 />
                 <MemberResults />

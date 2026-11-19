@@ -12,7 +12,7 @@ export function DiscardChangesButton({ dirty, onDiscard, children, ...props }: O
 
 export function DiscardChangesDialog({ open, onOpenChange, onDiscard }: { open: boolean; onOpenChange: (open: boolean) => void; onDiscard: () => void }) {
   return <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent size="sm">
+      <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>Discard unsaved changes?</AlertDialogTitle>
           <AlertDialogDescription>Your changes will not be saved.</AlertDialogDescription>

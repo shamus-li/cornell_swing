@@ -26,7 +26,7 @@ export function useEventRecords(eventId: string, onRsvpRemoved: () => void) {
   useEffect(() => {
     if (!eventId) return
     preloadMarkdownEditor()
-    void api<{ rsvps: RSVP[] }>(`/events/${eventId}/rsvps`).then(data => setRsvps(data.rsvps)).catch(err => setRsvpError(errorMessage(err)))
+    void api<{ rsvps: RSVP[] }>(`/events/${eventId}/rsvps`, {}, "RSVPs could not be loaded.").then(data => setRsvps(data.rsvps)).catch(err => setRsvpError(errorMessage(err)))
     void loadSheetData<EventActivity>(`/events/${eventId}/activity`, "This event's money and check-ins could not be loaded.", setActivity).catch(err => setActivityError(errorMessage(err)))
   }, [eventId])
   async function removeRsvp(email: string) {

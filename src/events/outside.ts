@@ -24,10 +24,11 @@ export function validateOutsideEvent(value: unknown): OutsideEventInput {
   if (!value || typeof value !== 'object') throw new Error('Enter the event details.')
   const input = value as Record<string, unknown>
   const limits = { groupName: 120, title: 160, date: 10, lastDate: 10, startTime: 5, endTime: 5, location: 300, city: 80, price: 100, url: 2000 }
+  const names: Record<string, string> = { groupName: 'group name', title: 'title', date: 'date', lastDate: 'last day', startTime: 'start time', endTime: 'end time', location: 'location', city: 'city', price: 'price', url: 'link' }
   const fields: Record<string, string> = {}
   for (const [key, limit] of Object.entries(limits)) {
     const field = input[key] ?? ''
-    if (typeof field !== 'string' || field.length > limit) throw new Error(`Check the event ${key}.`)
+    if (typeof field !== 'string' || field.length > limit) throw new Error(`Check the event ${names[key]}.`)
     fields[key] = field.trim()
   }
   if (!fields.title) throw new Error('Enter an event title.')

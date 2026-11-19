@@ -42,7 +42,7 @@ export function DeleteEventButton({ onDelete, noun = "event", disabled = false, 
     if (next) setError("")
   }}>
     <AlertDialogTrigger asChild><Button type="button" variant="destructive" disabled={disabled || busy}>Delete {noun}</Button></AlertDialogTrigger>
-    <AlertDialogContent size="sm" aria-busy={busy}>
+    <AlertDialogContent aria-busy={busy}>
       <AlertDialogHeader>
         <AlertDialogTitle>Delete {noun}?</AlertDialogTitle>
         <AlertDialogDescription>{includesRsvps ? `This will permanently delete the ${noun} and its RSVPs.` : `This will permanently delete the ${noun}.`}</AlertDialogDescription>

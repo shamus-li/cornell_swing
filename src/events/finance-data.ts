@@ -14,8 +14,6 @@ type EventRow = { id: string; title: string; date: string }
 type SheetRow = { index: number; date: string; amount: number; account: string; description: string; siteRow: boolean; eventId: string }
 
 const DAY_MS = 86_400_000
-// Reading whole sheets from Google takes seconds, so a page first gets the last read saved in KV, then asks again
-// with fresh set so that an edit to a sheet shows up right away.
 const accessToken = createCachedGoogleAccessTokenProvider(getGoogleAccessToken)
 // How far apart CampusGroups and the sheet can date the same transaction.
 const MATCH_DAYS = 14
@@ -122,6 +120,8 @@ export function buildEvents(rows: SheetRow[], events: EventRow[]): FinanceEvent[
   return [...grouped.values()].map(event => ({ ...event, earned: round(event.earned), spent: round(event.spent), grant: round(event.grant) })).sort((a, b) => b.date.localeCompare(a.date))
 }
 
+// Reading whole sheets from Google takes seconds, so a page first gets the last read saved in KV, then asks again
+// with fresh set so that an edit to a sheet shows up right away.
 async function cached<T>(env: Env, fresh: boolean, key: string, read: () => Promise<T>): Promise<T> {
   if (!fresh) {
     const stored = await env.MEMBER_CACHE.get<T>(key, 'json')

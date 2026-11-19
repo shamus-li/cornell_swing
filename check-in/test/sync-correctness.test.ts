@@ -143,6 +143,25 @@ describe("Notion pages changed by hand", () => {
     expect(notion.members).toHaveLength(3)
   })
 
+  it("reports a hand-added row whose timestamp is text every night until it is fixed", async () => {
+    const { sheets } = useFakes()
+    sheets.rows.push(["8/25/2026 7:00 PM", "Ada Lovelace", "ada@example.com", "", "Community Member", ""])
+
+    await quietly(() => expect(runNightlySync(env, token)).rejects.toThrow("0 synced, 1 failed"))
+    await quietly(() => expect(runNightlySync(env, token)).rejects.toThrow("0 synced, 1 failed"))
+  })
+
+  it("reports a text-timestamp row that an earlier sync skipped and recorded as done", async () => {
+    const { sheets } = useFakes()
+    sheets.rows.push(["8/25/2026 7:00 PM", "Ada Lovelace", "ada@example.com", "", "Community Member", ""])
+    await env.MEMBER_CACHE.put(ATTENDANCE_SYNC_STATE_KEY, JSON.stringify({
+      version: ATTENDANCE_SYNC_STATE_VERSION,
+      fingerprints: [JSON.stringify(["8/25/2026 7:00 PM", "Ada Lovelace", "ada@example.com", "Community Member", "", "", ""])],
+    }))
+
+    await quietly(() => expect(runNightlySync(env, token)).rejects.toThrow("0 synced, 1 failed"))
+  })
+
   it("syncs a night with more than 100 attendees", async () => {
     const { sheets, notion } = useFakes()
     for (let index = 0; index < 120; index += 1) {

@@ -25,7 +25,6 @@ export class FakeSheets {
   appends = 0
   updates = 0
   sorts = 0
-  transientFailures = 0
   failAppends = false
   failSort = false
   failUpdates = false
@@ -36,10 +35,6 @@ export class FakeSheets {
     return [
       http.get(/https:\/\/sheets\.googleapis\.com\/v4\/spreadsheets\/[^/]+\/values:batchGet/, ({ request }) => {
         this.reads += 1
-        if (this.transientFailures > 0) {
-          this.transientFailures -= 1
-          return new HttpResponse(null, { status: 503 })
-        }
         const columns = new URL(request.url).searchParams.getAll("ranges")
           .map((range) => range.match(/!([A-Z])/)![1].charCodeAt(0) - "A".charCodeAt(0))
         return HttpResponse.json({
@@ -50,10 +45,6 @@ export class FakeSheets {
       }),
       http.get(`${SHEETS_API}/:spreadsheetId/values/:range`, ({ params }) => {
         this.reads += 1
-        if (this.transientFailures > 0) {
-          this.transientFailures -= 1
-          return new HttpResponse(null, { status: 503 })
-        }
         if (String(params.range).startsWith("'Waivers'!")) return HttpResponse.json({ values: this.waivers.map((row) => [...row]) })
         const singleRow = String(params.range).match(/!A(\d+):F\1$/)
         if (singleRow) {

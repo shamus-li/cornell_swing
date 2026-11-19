@@ -23,9 +23,6 @@
 .event-markdown blockquote { margin-left: 0; padding-left: 16px; border-left: 2px solid var(--border); color: var(--muted-foreground); }
 .event-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 16px; }
 .event-actions:empty { display: none; }
-@media (pointer: coarse) {
-  .dialog-close { top: 4px; right: 4px; }
-}
 .calendar-menu { inset: auto; position-area: bottom span-right; position-try-fallbacks: flip-block; margin: 4px 0; min-width: 12rem; padding: 4px; color: var(--foreground); background: var(--background); border: 1px solid var(--border); border-radius: var(--radius); }
 .calendar-menu a { display: flex; align-items: center; min-height: var(--menu-row-height); padding-inline: 8px; border-radius: var(--radius-inner); font-size: var(--small-font-size); text-decoration: none; }
 .calendar-menu a:is(:hover, :focus-visible) { background: var(--muted); outline: none; }
@@ -47,9 +44,9 @@ time { font-variant-numeric: tabular-nums; }
 .next-event-row p { margin: 0; }
 .next-event-label { margin: 0 0 12px; color: var(--muted-foreground); font-size: var(--small-font-size); font-weight: 500; }
 .next-event-name { margin: 0 0 16px; font-size: var(--list-title-font-size); font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
-/* Date and place side by side; the place takes the leftover width and wraps if long. */
 .next-event-program { margin-top: 16px; }
 .next-event-program .event-markdown p { margin: 0; }
+/* Date and place side by side; the place takes the leftover width and wraps if long. */
 .next-event-details { display: flex; align-items: center; gap: 12px 32px; }
 .next-event-row:first-child { flex: none; }
 .next-event-row + .next-event-row { min-width: 0; }
@@ -62,6 +59,9 @@ time { font-variant-numeric: tabular-nums; }
 /* The date line runs beside the close button, so it stops short of it. */
 .event-dialog .event-eyebrow { padding-right: 28px; }
 .dialog-close { position: absolute; top: 10px; right: 12px; color: var(--muted-foreground); }
+@media (pointer: coarse) {
+  .dialog-close { top: 4px; right: 4px; }
+}
 .event-eyebrow { margin: 0 0 12px; }
 .event-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .event-error { color: var(--destructive); }

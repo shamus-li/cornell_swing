@@ -70,11 +70,11 @@ export function lessonSchedule({ startTime, endTime, lessonEndTime, socialStartT
 }
 // ["Lesson 8:00–9:00 PM", "Social dance 9:00–10:00 PM"]
 export const formatLessonSchedule = (event: Parameters<typeof lessonSchedule>[0]) => lessonSchedule(event).map(part => part.text)
-// Whether any day of the event is still to come; an event without a date hasn't happened yet.
 // Places close enough to count as Ithaca rather than a trip.
 export const ithacaArea = ['Ithaca', 'Newfield', 'Enfield', 'Danby', 'Caroline', 'Dryden', 'Freeville', 'Lansing', 'Groton', 'Trumansburg', 'Ulysses']
 // The first day of the academic year holding `today`. Years run August 1 through July 31.
 export const academicYearStart = (today: string) => `${Number(today.slice(0, 4)) - (Number(today.slice(5, 7)) < 8 ? 1 : 0)}-08-01`
+// Whether any day of the event is still to come; an event without a date hasn't happened yet.
 export const isUpcoming = ({ date, lastDate }: Pick<EventRecord, 'date' | 'lastDate'>, today: string) => !date || (lastDate || date) >= today
 // "Fri, Nov 13 – Sun, Nov 15" for an event running several days.
 export function formatEventDayRange({ date, lastDate, moreDays = [] }: Pick<EventRecord, 'date' | 'lastDate' | 'moreDays'>): string {
@@ -114,10 +114,10 @@ export function formatEventPrices({ tickets = [] }: Pick<EventRecord, 'tickets'>
   if (tickets.length && tickets.every(ticket => Number(ticket.price) === 0)) return ['Free']
   return tickets.map(ticket => `${ticket.name} ${Number(ticket.price) ? formatPrice(ticket.price) : 'free'}`)
 }
-// Up to $999.99, without leading zeros or more than two decimal places; empty when not announced.
 // A Google Maps search for a place in upstate New York.
 export const mapsSearchUrl = (place: string) => `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${place}, NY`)}`
 
+// Up to $999.99, without leading zeros or more than two decimal places; empty when not announced.
 export const isValidPrice = (price: string) => /^((0|[1-9]\d{0,2})(\.\d{1,2})?)?$/.test(price)
 // A real YYYY-MM-DD date, and a 24-hour HH:MM time.
 export const isValidDate = (date: string) => /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(date)) && new Date(date).toISOString().slice(0, 10) === date
@@ -172,10 +172,11 @@ export function validateEvent(value: unknown): EventInput {
   if (!value || typeof value !== 'object') throw new Error('Enter the event details.')
   const input = value as Record<string, unknown>
   const limits = { title: 160, date: 10, startTime: 5, endTime: 5, location: 300, description: 20000 }
+  const names: Record<string, string> = { title: 'title', date: 'date', startTime: 'start time', endTime: 'end time', location: 'location', description: 'description' }
   if (input.city !== undefined && (typeof input.city !== 'string' || input.city.length > 80)) throw new Error('Check the event city.')
   const fields: Record<string, string> = {}
   for (const [key, limit] of Object.entries(limits)) {
-    if (typeof input[key] !== 'string' || input[key].length > limit) throw new Error(key === 'description' && input.kind === 'normal' ? 'Notes can be up to 20,000 characters.' : `Check the event ${key}.`)
+    if (typeof input[key] !== 'string' || input[key].length > limit) throw new Error(key === 'description' && input.kind === 'normal' ? 'Notes can be up to 20,000 characters.' : `Check the event ${names[key]}.`)
     fields[key] = input[key].trim()
   }
   if (!fields.title) throw new Error('Enter an event title.')

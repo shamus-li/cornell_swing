@@ -7,7 +7,7 @@ import { handleApiRequest, handleCheckin, handleCheckinStatus } from "../worker"
 import { storeMemberCache } from "../worker/cache"
 import { eventChoices, findSession } from "../worker/events"
 import { dateKeyInTimeZone, timestampForSheet } from "../worker/google"
-import { syncPayments, syncSquare } from "../../src/events/square"
+import { syncPayments } from "../../src/events/square"
 import { resetEventsDb } from "./events-db"
 import { network } from "./network"
 

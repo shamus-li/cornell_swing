@@ -226,7 +226,7 @@ label.newsletter-field { gap: 4px; }
 /* Wide screens: the editor starts under the title and reaches past the page width on the right, so the header stays where the other tabs have it. */
 @media (min-width: 1130px) {
   .newsletter { grid-template-columns: minmax(260px, 340px) minmax(674px, 1fr); align-items: start; width: min(1100px, 50vw + 401px); }
-  .manage-main:has(.newsletter) [data-slot="tabs-list"] { width: min(1100px, 50vw + 401px); }
+  .manage-main:has(.newsletter:not([hidden] *)) [data-slot="tabs-list"] { width: min(1100px, 50vw + 401px); }
   /* The small margin keeps focus rings from being clipped, and lines the first field up with the toolbar's buttons when scrolled. */
   .newsletter-controls { position: sticky; top: 4px; max-height: calc(100dvh - 8px); margin: -4px; padding: 4px; overflow-y: auto; scrollbar-width: thin; scrollbar-gutter: stable; }
 }
@@ -242,7 +242,6 @@ label.newsletter-field { gap: 4px; }
   [data-slot="tabs-trigger"] { padding: 0 10px; }
   /* Tighter columns keep Remove RSVP in view. */
   .guest-list :is([data-slot="table-head"], [data-slot="table-cell"]) { padding-inline: 6px; }
-  /* The date takes its own line above the times. */
   /* Lesson labels sit above their fields, so a start and end time fit side by side. */
   .normal-event-edit .editor-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .normal-event-edit .editor-row-top > :is(span, label) { padding-top: 0; }

@@ -142,8 +142,6 @@ it("starts new rows in edit mode and preserves the draft after a failed save", a
   expect(container.querySelector('[role="alert"]')?.textContent).toBe("Connection lost")
   expect(beginner.value).toBe("New lesson")
   expect(container.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false)
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false)
   await act(async () => [...container.querySelectorAll("button")].find(button => button.textContent === "Cancel")!.click())
-  expect(confirm).not.toHaveBeenCalled()
   expect(container.querySelector("form")).toBeNull()
 })

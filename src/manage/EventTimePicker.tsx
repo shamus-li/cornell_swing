@@ -53,7 +53,7 @@ export function EventTimePicker({ id, value, onChange, label, disabled, required
     itemToStringLabel={timeLabel}
     onInputValueChange={(next, details) => { if (details.reason === "input-change") edit(next) }}
     onValueChange={next => { if (next !== null) edit(next === "tba" ? "" : timeLabel(next)) }}>
-    <ComboboxInput id={id} ref={input} disabled={disabled} aria-label={label} placeholder={placeholder} className="w-full" showTrigger={false}
+    <ComboboxInput id={id} ref={input} disabled={disabled} aria-label={label} placeholder={placeholder} className="w-full"
       onFocus={() => { focused.current = true }}
       onBlur={() => {
         focused.current = false

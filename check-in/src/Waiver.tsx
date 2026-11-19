@@ -175,6 +175,7 @@ export function NonCornellWaiver({
           method: "POST",
           headers: { "Content-Type": "application/json", Accept: "application/json" },
           body: JSON.stringify({ name, email, phone, signature }),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         })
         const payload = (await response.json().catch(() => ({}))) as WaiverResponse
         if (payload.unavailable) return setSignOnPhone(true)

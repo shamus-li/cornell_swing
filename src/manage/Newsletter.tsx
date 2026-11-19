@@ -52,10 +52,13 @@ export function Newsletter({ events, outside }: { events: EventRecord[]; outside
   const upcoming = events.filter(event => event.published && event.date >= today)
   const lessons = upcoming.filter(event => event.kind === "normal")
   const specials = upcoming.filter(event => event.kind === "special" && hasEventDetails(event))
-  // The next lesson, which is this coming Monday's.
-  const [lessonId, setLessonId] = useState(lessons[0]?.id ?? none)
-  // The next special event is featured and later ones are listed under Coming up.
-  const [placement, setPlacement] = useState<Record<string, Placement>>(() => Object.fromEntries(specials.map((event, index) => [event.id, index ? "listed" : "featured"])))
+  // The next lesson, which is this coming Monday's, until the organizer picks another.
+  const [lessonChoice, setLessonId] = useState<string | null>(null)
+  const lessonId = lessonChoice ?? lessons[0]?.id ?? none
+  // The organizer's choices; otherwise the next special event is featured and later ones, including
+  // events published while the newsletter is open, are listed under Coming up.
+  const [placement, setPlacement] = useState<Record<string, Placement>>({})
+  const placeOf = (event: EventRecord) => placement[event.id] ?? (event.id === specials[0].id ? "featured" : "listed")
   // Other groups' dances stay out until an organizer ticks them.
   const [communityIds, setCommunityIds] = useState<string[]>([])
   const [theme, setTheme] = useState(false)
@@ -91,8 +94,8 @@ export function Newsletter({ events, outside }: { events: EventRecord[]; outside
   const partHtml = (part: Part) => saved[part] ?? builtIn[part]()
 
   const lesson = lessons.find(event => event.id === lessonId)
-  const featured = specials.filter(event => placement[event.id] === "featured")
-  const listed = specials.filter(event => placement[event.id] === "listed")
+  const featured = specials.filter(event => placeOf(event) === "featured")
+  const listed = specials.filter(event => placeOf(event) === "listed")
   const communityEvents = outside.filter(event => event.published && isUpcoming(event, today))
   const community = communityEvents.filter(event => communityIds.includes(event.id))
   // The filters only narrow the list to pick from, so ticked events stay listed and stay in the email.
@@ -144,7 +147,7 @@ export function Newsletter({ events, outside }: { events: EventRecord[]; outside
     else if (id === "glance") setGlanceShown(false)
     else if (id === "events") setPlacement(current => ({ ...current, ...Object.fromEntries(listed.map(event => [event.id, "out"])) }))
     else if (id === "community") setCommunityIds([])
-    else if (placement[id]) setPlacement(current => ({ ...current, [id]: "out" }))
+    else if (specials.some(event => event.id === id)) setPlacement(current => ({ ...current, [id]: "out" }))
     else setNotes(current => current.filter(note => note !== id))
   }
   async function saveTemplate(part: Part) {
@@ -220,7 +223,7 @@ export function Newsletter({ events, outside }: { events: EventRecord[]; outside
       </div>
       {specials.length > 0 && <fieldset className="newsletter-field"><legend>Special events</legend>
         <ul className="newsletter-rows">{specials.map(event => {
-          const place = placement[event.id] ?? "out"
+          const place = placeOf(event)
           const label = place === "featured" ? `Stop featuring ${event.title}` : `Feature ${event.title}`
           return <li key={event.id} className="newsletter-special">
             <ToggleRow on={place !== "out"} onChange={on => setPlace(event.id, on ? "listed" : "out")}><span>{event.title}</span><span className="event-muted">{shortDate(event)}{place === "featured" && " · Featured"}</span></ToggleRow>

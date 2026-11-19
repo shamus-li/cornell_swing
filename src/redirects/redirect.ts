@@ -2,7 +2,7 @@ export type RedirectCode = 301 | 302
 export type Redirect = { source: string; destination: string; code: RedirectCode }
 
 // Bulk Redirects run before the Worker, so a redirect on these paths would hide the site or lock out managers.
-const reserved = ['/manage', '/redirects', '/check-in', '/api', '/assets', '/cdn-cgi']
+const reserved = ['/events', '/manage', '/redirects', '/check-in', '/api', '/assets', '/cdn-cgi']
 
 export function canonicalSource(source: string): string {
   const normalized = source.trim().replace(/^\/*/, '/')

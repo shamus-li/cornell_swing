@@ -1,7 +1,7 @@
 import { useId, useState } from "react"
 import { Button } from "../components/ui/button"
 import { Input } from "../components/ui/input"
-import { formatEventDate, formatEventTime, todayInNewYork } from "../events/model"
+import { formatEventDate, formatEventDayRange, formatEventTime, todayInNewYork } from "../events/model"
 import { type OutsideEvent } from "../events/outside"
 import { StylePicker } from "../events/StylePicker"
 import { EventDatePicker } from "./EventDatePicker"
@@ -10,7 +10,7 @@ import { DeleteEventButton } from "./DeleteEventButton"
 import { api, errorMessage } from "./api"
 
 export const blankOutsideEvent = (): OutsideEvent => ({ id: "", kind: "outside", groupName: "", title: "", date: todayInNewYork(), lastDate: "", startTime: "", endTime: "", location: "", city: "Ithaca", styles: [], price: "", url: "", published: false, needsReview: false, updatedAt: "", fromFeed: false, sourceNote: "" })
-export const outsideSummary = (event: OutsideEvent) => [event.groupName, event.styles.join(", "), formatEventDate(event.date, { weekday: "short" }), event.startTime && formatEventTime(event), event.location, event.city !== "Ithaca" && event.city].filter(Boolean).join(" · ")
+export const outsideSummary = (event: OutsideEvent) => [event.groupName, event.styles.join(", "), event.lastDate ? formatEventDayRange(event) : formatEventDate(event.date, { weekday: "short" }), event.startTime && formatEventTime(event), event.location, event.city !== "Ithaca" && event.city].filter(Boolean).join(" · ")
 
 // Another group's dance, edited in place in the Special events list. Published ones show on /events.
 export function OutsideEventForm({ event, groups, onSave, onCancel, onDelete }: { event: OutsideEvent; groups: string[]; onSave: (event: OutsideEvent) => void; onCancel: () => void; onDelete?: () => void }) {

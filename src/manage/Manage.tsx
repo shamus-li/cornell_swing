@@ -46,6 +46,8 @@ export default function Manage({ initialEvents }: { initialEvents?: ManagedEvent
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
   const [tab, setTab] = useState<ManagerTab>(() => managerTabs.find(item => item.value === searchParam("tab"))?.value ?? "special")
+  // The newsletter stays mounted once opened, so its typed edits survive a visit to another tab or event.
+  const [newsletterOpened, setNewsletterOpened] = useState(tab === "newsletter")
   const [editingId, setEditingId] = useState<string | null>(() => searchParam("event"))
   const editing = editingId === "new" ? { ...newEvent("special"), rsvpCount: 0 } : events.find(event => event.id === editingId) ?? null
   const [activeNormal, setActiveNormal] = useState<string | null>(null)
@@ -69,6 +71,7 @@ export default function Manage({ initialEvents }: { initialEvents?: ManagedEvent
       url.searchParams.set("tab", next)
       window.history.replaceState(window.history.state, "", url)
       setTab(next)
+      if (next === "newsletter") setNewsletterOpened(true)
       setEditingOutside(null)
     })
   }
@@ -89,7 +92,7 @@ export default function Manage({ initialEvents }: { initialEvents?: ManagedEvent
     setEditingId(null)
   }
   async function load() {
-    const data = await api<{ events: ManagedEvent[] }>("/events")
+    const data = await api<{ events: ManagedEvent[] }>("/events", {}, "Events could not be loaded.")
     setEvents(data.events.sort(byDate))
   }
   useEffect(() => { if (initialEvents === undefined) void load().catch(err => setError(errorMessage(err))).finally(() => setLoading(false)) }, [])
@@ -150,7 +153,9 @@ export default function Manage({ initialEvents }: { initialEvents?: ManagedEvent
   return <>
     <header className="site-header manage-header"><SiteBrand /></header>
     <main className="manage-main">
-      {editing ? <EventEditor key={`${editing.id || "new"}-${editing.updatedAt}`} event={editing} leaveGuard={leaveGuard} onReplace={acceptSavedEvent} onCancel={closeSpecial} onRsvpChange={() => removeRsvpCount(editing.id)} onSave={event => { acceptSavedEvent(event); closeSpecial() }} onDelete={() => acceptDeletedEvent(editing.id)} /> : <>
+      {editing && <EventEditor key={`${editing.id || "new"}-${editing.updatedAt}`} event={editing} leaveGuard={leaveGuard} onReplace={acceptSavedEvent} onCancel={closeSpecial} onRsvpChange={() => removeRsvpCount(editing.id)} onSave={event => { acceptSavedEvent(event); closeSpecial() }} onDelete={() => acceptDeletedEvent(editing.id)} />}
+      {/* Kept mounted under the event editor so the tabs keep their drafts, like the newsletter's typed edits. */}
+      <div hidden={!!editing}>
         <div className="manage-title">
           <h1>{tabLabel}</h1>
           {tab === "special" && <div className="manage-title-actions">
@@ -167,12 +172,13 @@ export default function Manage({ initialEvents }: { initialEvents?: ManagedEvent
         {notice && <p role="status" className="manage-notice">{notice}</p>}
         {error && <p role="alert" className="event-error manage-notice">{error} <Button variant="link" size="sm" onClick={() => window.location.reload()}>Reload</Button></p>}
         <TabsContent value={tab} className="manage-panel">
-          {tab === "settings" ? <><SheetConnection onSync={load} /><SquareConnection /><CampusGroupsUpload /><DanceFeeds /><AlertEmail /></> : tab === "finances" ? <FinanceOverview /> : loading ? <p role="status" className="event-muted manage-notice">Loading events…</p> : tab === "newsletter" ? <Newsletter outside={outside} events={events} /> : tab === "special"
+          {newsletterOpened && !loading && <div hidden={tab !== "newsletter"}><Newsletter outside={outside} events={events} /></div>}
+          {tab === "settings" ? <><SheetConnection onSync={load} /><SquareConnection /><CampusGroupsUpload /><DanceFeeds /><AlertEmail /></> : tab === "finances" ? <FinanceOverview /> : loading ? <p role="status" className="event-muted manage-notice">Loading events…</p> : tab === "newsletter" ? null : tab === "special"
             ? <>{review.length > 0 && <section className="manage-group" aria-label="Waiting for review"><h2>Waiting for review</h2><div className="manage-list">{review.map(outsideRow)}</div></section>}<EventGroups<ManagedEvent | OutsideEvent> events={[...events.filter(event => event.kind === "special" && groupFilter !== "theirs"), ...shownOutside.filter(event => !review.includes(event))].sort(byDate)} render={item => item.kind === "outside" ? outsideRow(item) : specialRow(item)} empty="No special events yet." first={editingOutside === "" && <OutsideEventForm event={blankOutsideEvent()} groups={groups} onSave={acceptOutside} onCancel={() => setEditingOutside(null)} />} /></>
             : <EventGroups events={events.filter(event => event.kind === "normal")} render={lessonRow} empty="No weekly lessons yet." first={activeNormal === "" && <NormalEventRow ref={normalEditor} editing onEdit={() => {}} event={newEvent("normal")} onSave={saveNormal} onCancel={() => setActiveNormal(null)} />} />}
         </TabsContent>
         </Tabs>
-      </>}
+      </div>
     </main>
   </>
 }
@@ -226,7 +232,7 @@ function EventEditor({ event, leaveGuard, onSave, onReplace, onDelete, onCancel,
   async function latest(): Promise<EventRecord | null> {
     setBusy(true); setError("")
     try {
-      const { events } = await api<{ events: ManagedEvent[] }>("/events")
+      const { events } = await api<{ events: ManagedEvent[] }>("/events", {}, "The latest version could not be loaded.")
       const found = events.find(item => item.id === event.id)
       if (!found) setError("This event was deleted.")
       return found ?? null
@@ -330,7 +336,6 @@ function EventDays({ event, disabled, onChange }: { event: EventRecord; disabled
   </div>
 }
 
-// Keystrokes that would make an invalid price are ignored. Leaving the field writes cents in full, "12.5" as "12.50".
 // The ticket types people choose from at check-in. Days only matters for an event with a last day.
 function TicketTypes({ tickets, eventDays, disabled, onChange }: { tickets: EventTicket[]; eventDays: number; disabled: boolean; onChange: (tickets: EventTicket[]) => void }) {
   const addTicket = useRef<HTMLButtonElement>(null)
