@@ -1,4 +1,4 @@
-import { findCharge, isAwaitingPayment, settleCardCharge, UNSENT_CASH } from '../../check-in/worker/door'
+import { chargeForPayment, isAwaitingPayment, settleCardCharge, UNSENT_CASH } from '../../check-in/worker/door'
 import { findSession } from '../../check-in/worker/events'
 import { sendAlert } from './alert-email'
 import { dateKeyInTimeZone, timestampForSheet } from '../../check-in/worker/google'
@@ -125,15 +125,7 @@ export async function refundCash(env: Env, paymentId: string, key: string): Prom
 
 type SeenPayment = { amount: number; fee: number }
 
-// The door phone sends its charge's ID as a note on the sale. Square keeps that note on the sale's order, not
-// on the payment, so this finds which charge a payment is for, whichever phone took it.
-async function doorChargeId(env: Env, token: string, payment: Payment): Promise<string | undefined> {
-  if (!payment.order_id) return undefined
-  const order = await api<unknown>(env, token, `/v2/orders/${payment.order_id}`)
-  return JSON.stringify(order).match(/door:([0-9a-f-]{36})/)?.[1]
-}
-
-async function savePayment(env: Env, token: string, payment: Payment, seen?: SeenPayment): Promise<void> {
+async function savePayment(env: Env, payment: Payment, seen?: SeenPayment): Promise<void> {
   const amount = payment.amount_money.amount - (payment.refunded_money?.amount ?? 0)
   const fee = (payment.processing_fee ?? []).reduce((sum, item) => sum + item.amount_money.amount, 0)
   // Listing a payment again only picks up refunds and fees.
@@ -144,8 +136,7 @@ async function savePayment(env: Env, token: string, payment: Payment, seen?: See
   // Door cash whose reply from Square was lost. Its row is already saved, so the insert below changes nothing.
   if (payment.reference_id) await linkCash(env, payment.reference_id, payment.id)
   const paidAt = Date.parse(payment.created_at)
-  const chargeId = await doorChargeId(env, token, payment)
-  const charge = chargeId ? await findCharge(env, chargeId) : null
+  const charge = await chargeForPayment(env, payment.order_id, payment.amount_money.amount, paidAt)
   const settles = charge && (charge.status === 'pending' || isAwaitingPayment(charge)) && payment.amount_money.amount === charge.amount
   // This runs first so a failed check-in leaves the payment unsaved, and the next sync tries it again.
   if (settles) await settleCardCharge(env, charge, payment.id, paidAt)
@@ -192,7 +183,7 @@ export async function syncPayments(env: Env, relistMs = RELIST_MS): Promise<void
     do {
       const query = new URLSearchParams({ begin_time: begin, sort_order: 'ASC', limit: '100', ...cursor && { cursor } })
       const page = await api<{ payments?: Payment[]; cursor?: string }>(env, token, `/v2/payments?${query}`)
-      for (const payment of page.payments ?? []) if (payment.status === 'COMPLETED') await savePayment(env, token, payment, seen.get(payment.id))
+      for (const payment of page.payments ?? []) if (payment.status === 'COMPLETED') await savePayment(env, payment, seen.get(payment.id))
       cursor = page.cursor
     } while (cursor)
     await alertMissingPayments(env)

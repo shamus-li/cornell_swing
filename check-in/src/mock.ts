@@ -131,7 +131,7 @@ async function respond(url: string, init: RequestInit = {}): Promise<Response> {
     return json({ checkedIn: checkedIn.has(checkinKey), next: nextSteps(body.email, body.affiliation) })
   }
   if (path.endsWith("api/door/queue")) {
-    return json({ applicationId: "mock-app", justPaid, charges: [...doorCharges.values()].map(({ id, body: person, ticketName, amount, createdAt, verifying }) => ({ id, label: person.name, ticketName, amount, createdAt, verifying })) })
+    return json({ applicationId: "mock-app", justPaid, charges: [...doorCharges.values()].map(({ id, body: person, ticketName, amount, createdAt, verifying }) => ({ id, label: person.name, ticketName, amount, note: `${person.name} · Sweater Weather Swing`, createdAt, verifying })) })
   }
   if (path.endsWith("api/door/charges")) {
     const id = `mock-${doorCharges.size + 1}`

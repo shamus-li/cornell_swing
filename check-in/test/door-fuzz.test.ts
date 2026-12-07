@@ -38,14 +38,14 @@ type Person = { attendee: { memberId: null; name: string; email: string; phone: 
 const PLANS: Person["plan"][] = ["card", "card", "card", "lost-return", "no-return", "cancel-then-cash", "switch-ticket", "cash", "cash", "cash-retry", "two-laptops"]
 
 let squarePayments: Record<string, unknown>[] = []
-let orders: Record<string, object> = {}
 let settleIds = 0
 let squareIds = 0
 
-async function ringUp(amount: number, chargeId: string) {
+// A sale on a door phone, whose ID Square's return gives as orderId.
+async function ringUp(amount: number): Promise<string> {
   const id = `square-${++squareIds}`
-  orders[`order-${id}`] = { order: { line_items: [{ note: `door:${chargeId} Someone` }] } }
   squarePayments.push({ id, order_id: `order-${id}`, created_at: new Date().toISOString(), status: "COMPLETED", source_type: "CARD", amount_money: { amount, currency: "USD" }, processing_fee: [{ amount_money: { amount: 50, currency: "USD" } }] })
+  return `order-${id}`
 }
 
 async function runDoor(seed: number, count: number) {
@@ -101,12 +101,12 @@ async function runDoor(seed: number, count: number) {
       expect((await settle(person)).status).toBe(201)
       return
     }
-    await ringUp(AMOUNTS[person.ticketId], id)
+    const orderId = await ringUp(AMOUNTS[person.ticketId])
     charged.set(id, person)
     // The next person may step up before the site has looked at Square.
     if (person.plan === "card") {
       advance(next() * 3)
-      await post(`door/charges/${id}/return`, { ok: true })
+      await post(`door/charges/${id}/return`, { ok: true, orderId })
     } else if (person.plan === "no-return") {
       advance(1)
       await get(`door/charges/${id}`)
@@ -168,10 +168,8 @@ beforeEach(async () => {
   squarePayments = []
   await env.EVENTS_DB.prepare("INSERT INTO events (id, kind, title, date, startTime, endTime, tickets, updatedAt) VALUES ('dance', 'special', 'Dance', '2026-11-13', '18:00', '22:00', ?, '')").bind(JSON.stringify(TICKETS)).run()
   await env.EVENTS_DB.prepare("INSERT INTO square_connection (id, merchantId, name, accessToken, refreshToken, expiresAt, syncedAt) VALUES (1, 'club', 'Club', 'token', 'refresh', '2099-01-01T00:00:00Z', ?)").bind(new Date(START - 60_000).toISOString()).run()
-  orders = {}
   network.use(
     http.get("https://connect.squareup.com/v2/payments", () => HttpResponse.json({ payments: squarePayments })),
-    http.get("https://connect.squareup.com/v2/orders/:id", ({ params }) => HttpResponse.json(orders[params.id as string])),
   )
 })
 afterEach(() => vi.useRealTimers())
@@ -201,9 +199,9 @@ describe("a busy door with several laptops and phones", () => {
     const ids = await Promise.all([0, 1].map(async (index) => ((await (await post("door/charges", { ...person(index), ticketId: "general" })).json()) as { id: string }).id))
     await post(`door/charges/${ids[0]}/tap`, {})
     advance(8)
-    await ringUp(1500, ids[0])
+    const orderId = await ringUp(1500)
     advance(10)
-    await Promise.all([get("door/queue"), get(`door/charges/${ids[0]}`), get(`door/charges/${ids[1]}`), syncPayments(env), syncPayments(env), post(`door/charges/${ids[0]}/return`, { ok: true })])
+    await Promise.all([get("door/queue"), get(`door/charges/${ids[0]}`), get(`door/charges/${ids[1]}`), syncPayments(env), syncPayments(env), post(`door/charges/${ids[0]}/return`, { ok: true, orderId })])
     expect(await env.EVENTS_DB.prepare("SELECT status FROM door_charges WHERE id = ?").bind(ids[0]).first("status")).toBe("card")
     expect(await env.EVENTS_DB.prepare("SELECT status FROM door_charges WHERE id = ?").bind(ids[1]).first("status")).toBe("pending")
     expect(await count("SELECT COUNT(*) AS count FROM square_payments")).toBe(1)
@@ -213,11 +211,11 @@ describe("a busy door with several laptops and phones", () => {
     const ids = await Promise.all([0, 1].map(async (index) => ((await (await post("door/charges", { ...person(index), ticketId: "general" })).json()) as { id: string }).id))
     await post(`door/charges/${ids[0]}/tap`, {})
     advance(8)
-    await ringUp(1500, ids[0])
+    await ringUp(1500)
     advance(2)
     await post(`door/charges/${ids[1]}/tap`, {})
     advance(8)
-    await ringUp(1500, ids[1])
+    await ringUp(1500)
     advance(1)
     await syncPayments(env)
     const { results } = await env.EVENTS_DB.prepare("SELECT id, paymentId FROM door_charges").all<{ id: string; paymentId: string }>()

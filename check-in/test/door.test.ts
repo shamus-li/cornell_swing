@@ -41,12 +41,9 @@ const isCheckedIn = async (timestamp = Date.now()) =>
 const queue = async () => ((await (await get("door/queue")).json()) as { charges: { id: string; label: string; ticketName: string; amount: number; verifying: boolean }[] }).charges
 
 let payments: Record<string, unknown>[] = []
-let orders: Record<string, object> = {}
-// A sale from a door phone keeps the charge's ID in a note on its order.
-const squarePayment = (chargeId: string | null, amount = 1500, id = "square-1") => {
-  orders[`order-${id}`] = { order: { id: `order-${id}`, line_items: [{ name: "Custom Amount", note: chargeId ? `door:${chargeId} Ada L. General` : "T-shirt" }] } }
-  return { id, order_id: `order-${id}`, created_at: new Date().toISOString(), status: "COMPLETED", source_type: "CARD", amount_money: { amount, currency: "USD" }, processing_fee: [{ amount_money: { amount: 54, currency: "USD" } }] }
-}
+// A sale on a door phone. Square's return names its order, order-<payment ID>.
+const squarePayment = (amount = 1500, id = "square-1") =>
+  ({ id, order_id: `order-${id}`, created_at: new Date().toISOString(), status: "COMPLETED", source_type: "CARD", amount_money: { amount, currency: "USD" }, processing_fee: [{ amount_money: { amount: 54, currency: "USD" } }] })
 const tap = (id: string) => post(`door/charges/${id}/tap`, {})
 
 beforeEach(async () => {
@@ -60,13 +57,11 @@ beforeEach(async () => {
     })
   }
   payments = []
-  orders = {}
   await env.EVENTS_DB.prepare("INSERT INTO events (id, kind, title, date, moreDays, lastDate, startTime, endTime, tickets, updatedAt) VALUES ('weekend', 'special', 'Sweater Weather Swing', ?1, ?2, ?3, '00:00', '23:59', ?4, '')")
     .bind(today(), JSON.stringify([{ date: tomorrow(), startTime: "00:00", endTime: "23:59" }]), tomorrow(), JSON.stringify(tickets)).run()
   await env.EVENTS_DB.prepare("INSERT INTO square_connection (id, merchantId, name, accessToken, refreshToken, expiresAt, syncedAt) VALUES (1, 'club', 'Club', 'token', 'refresh', '2099-01-01T00:00:00Z', ?)").bind(new Date(Date.now() - 60_000).toISOString()).run()
   network.use(
     http.get("https://connect.squareup.com/v2/payments", () => HttpResponse.json({ payments })),
-    http.get("https://connect.squareup.com/v2/orders/:id", ({ params }) => HttpResponse.json(orders[params.id as string])),
     http.get("https://sheets.googleapis.com/v4/spreadsheets/:id/values:batchGet", () => HttpResponse.json({ valueRanges: [{}, {}, {}] })),
     http.post("https://sheets.googleapis.com/v4/spreadsheets/:id/values:batchUpdate", () => HttpResponse.json({})),
   )
@@ -148,7 +143,7 @@ describe("door tickets", () => {
     expect(await (await get(`door/charges/${id}`)).json()).toEqual({ status: "pending", reader: "phone" })
 
     await tap(id)
-    payments.push(squarePayment(id))
+    payments.push(squarePayment())
     await syncPayments(env)
     expect(await isCheckedIn()).toBe(true)
     expect(await queue()).toEqual([])
@@ -161,12 +156,12 @@ describe("door tickets", () => {
     const send = vi.fn()
     const { id } = (await (await post("door/charges", general)).json()) as { id: string }
     await tap(id)
-    expect(await (await post(`door/charges/${id}/return`, { ok: true })).json()).toEqual({ status: "paid", name: "Ada" })
+    expect(await (await post(`door/charges/${id}/return`, { ok: true, orderId: "order-paid-later" })).json()).toEqual({ status: "paid", name: "Ada" })
     expect(await isCheckedIn()).toBe(true)
     expect(await queue()).toEqual([])
     expect(await (await get(`door/charges/${id}`)).json()).toMatchObject({ status: "paid" })
 
-    payments.push(squarePayment(id, 1500, "paid-later"))
+    payments.push(squarePayment(1500, "paid-later"))
     await syncPayments({ ...env, ALERT_EMAIL: { send } } as unknown as Env)
     expect(await env.EVENTS_DB.prepare("SELECT status, paymentId, callbackAt FROM door_charges").first()).toEqual({ status: "card", paymentId: "paid-later", callbackAt: null })
     expect(send).not.toHaveBeenCalled()
@@ -199,26 +194,32 @@ describe("door tickets", () => {
     const second = (await (await post("door/charges", { ...ada, email: "grace@example.com", name: "Grace Hopper", ticketId: "general" })).json()) as { id: string }
     await tap(first.id)
     await tap(second.id)
-    payments.push(squarePayment(second.id, 1500, "paid-second"), squarePayment(first.id, 1500, "paid-first"))
+    await post(`door/charges/${second.id}/return`, { ok: true, orderId: "order-paid-second" })
+    await post(`door/charges/${first.id}/return`, { ok: true, orderId: "order-paid-first" })
+    payments.push(squarePayment(1500, "paid-first"), squarePayment(1500, "paid-second"))
     await syncPayments(env)
     expect(await env.EVENTS_DB.prepare("SELECT paymentId FROM door_charges WHERE id = ?").bind(first.id).first("paymentId")).toBe("paid-first")
     expect(await env.EVENTS_DB.prepare("SELECT paymentId FROM door_charges WHERE id = ?").bind(second.id).first("paymentId")).toBe("paid-second")
   })
 
-  it("leaves other Square sales alone, even for the same amount while someone is paying", async () => {
+  it("checks in both people who tapped when two returns of the same amount are lost", async () => {
+    await post("door/charges", general)
+    await post("door/charges", { ...ada, email: "grace@example.com", name: "Grace Hopper", ticketId: "general" })
+    for (const { id } of await queue()) await tap(id)
+    payments.push(squarePayment(1500, "paid-a"), squarePayment(1500, "paid-b"))
+    await syncPayments(env)
+    expect((await env.EVENTS_DB.prepare("SELECT paymentId FROM door_charges ORDER BY paymentId").all()).results).toEqual([{ paymentId: "paid-a" }, { paymentId: "paid-b" }])
+  })
+
+  it("leaves other Square sales alone: one of another amount, or of the same amount when nobody tapped", async () => {
     const { id } = (await (await post("door/charges", general)).json()) as { id: string }
+    payments.push(squarePayment(1500, "t-shirt"))
+    await syncPayments(env)
     await tap(id)
-    payments.push(squarePayment(null))
+    payments.push(squarePayment(2000, "mug"))
     await syncPayments(env)
     expect(await isCheckedIn()).toBe(false)
     expect(await env.EVENTS_DB.prepare("SELECT status FROM door_charges").first("status")).toBe("pending")
-  })
-
-  it("asks to connect again when the connection lacks permission to read orders", async () => {
-    payments.push({ ...squarePayment(null), order_id: "no-access" })
-    network.use(http.get("https://connect.squareup.com/v2/orders/no-access", () => HttpResponse.json({ errors: [{ code: "INSUFFICIENT_SCOPES" }] }, { status: 403 })))
-    await syncPayments(env)
-    expect(await env.EVENTS_DB.prepare("SELECT COUNT(*) AS count FROM square_connection").first("count")).toBe(0)
   })
 
   it("refuses a card charge for a ticket the event doesn't have", async () => {
@@ -229,7 +230,7 @@ describe("door tickets", () => {
   it("settles a card charge without any return from Square, when the laptop asks", async () => {
     const { id } = (await (await post("door/charges", general)).json()) as { id: string }
     await tap(id)
-    payments.push(squarePayment(id))
+    payments.push(squarePayment())
     await env.EVENTS_DB.prepare("UPDATE square_connection SET syncedAt = ?").bind(new Date(Date.now() - 60_000).toISOString()).run()
     expect(await (await get(`door/charges/${id}`)).json()).toMatchObject({ status: "paid" })
     expect(await isCheckedIn()).toBe(true)
@@ -248,7 +249,7 @@ describe("door tickets", () => {
     await tap(id)
     await handleApiRequest(new Request(`https://example.com/check-in/api/door/charges/${id}`, { method: "DELETE" }), env)
     expect(await queue()).toEqual([])
-    payments.push(squarePayment(id))
+    payments.push(squarePayment())
     await syncPayments(env)
     expect(await isCheckedIn()).toBe(false)
     expect(await env.EVENTS_DB.prepare("SELECT status FROM door_charges").first("status")).toBe("canceled")
@@ -268,7 +269,7 @@ describe("door tickets", () => {
     expect(second.id).not.toBe(first.id)
     expect(await queue()).toMatchObject([{ id: second.id, ticketName: "Weekend pass", amount: 2500 }])
     await tap(first.id)
-    payments.push(squarePayment(first.id))
+    payments.push(squarePayment())
     await syncPayments(env)
     expect(await isCheckedIn()).toBe(false)
   })
@@ -276,7 +277,7 @@ describe("door tickets", () => {
   it("doesn't settle a payment for the wrong amount", async () => {
     const { id } = (await (await post("door/charges", general)).json()) as { id: string }
     await tap(id)
-    payments.push(squarePayment(id, 100))
+    payments.push(squarePayment(100))
     await syncPayments(env)
     expect(await isCheckedIn()).toBe(false)
     expect(await queue()).toMatchObject([{ id }])
@@ -458,7 +459,7 @@ describe("choosing the event at the kiosk", () => {
 describe("the Square Terminal", () => {
   type FakeCheckout = { status: string; payment_ids?: string[]; updated_at: string }
   let checkouts: Record<string, FakeCheckout> = {}
-  let lines: { name: string; note: string }[] = []
+  let sent: unknown[] = []
   let refuse = false
   const bob = { ...general, name: "Bob Ross", email: "bob@example.com" }
   // Laptops look at the Terminal at most every second and a half, which a test doesn't wait for.
@@ -467,22 +468,24 @@ describe("the Square Terminal", () => {
     return (await get(`door/charges/${id}`)).json()
   }
   const charge = async (body = general) => ((await (await post("door/charges", body)).json()) as { id: string; reader: string })
+  const checkoutKey = (id: string) => env.EVENTS_DB.prepare("SELECT checkoutKey FROM door_charges WHERE id = ?").bind(id).first<string>("checkoutKey")
   const checkoutOf = async (id: string) => checkouts[(await env.EVENTS_DB.prepare("SELECT checkoutId FROM door_charges WHERE id = ?").bind(id).first<string>("checkoutId"))!]
 
   beforeEach(async () => {
     checkouts = {}
-    lines = []
+    sent = []
     refuse = false
     await env.EVENTS_DB.exec("UPDATE square_connection SET deviceId = 'terminal-1', locationId = 'door', reader = 'terminal'")
     network.use(
       http.post("https://connect.squareup.com/v2/orders", async ({ request }) => {
-        const { idempotency_key: key, order } = (await request.json()) as { idempotency_key: string; order: { line_items: { name: string; note: string }[] } }
-        lines.push(order.line_items[0])
+        const { idempotency_key: key, order } = (await request.json()) as { idempotency_key: string; order: object }
+        sent.push(order)
         return HttpResponse.json({ order: { id: key } })
       }),
       http.post("https://connect.squareup.com/v2/terminals/checkouts", async ({ request }) => {
         if (refuse) return HttpResponse.json({ errors: [{ code: "DEVICE_NOT_FOUND" }] }, { status: 400 })
-        const { idempotency_key: key } = (await request.json()) as { idempotency_key: string }
+        const { idempotency_key: key, checkout } = (await request.json()) as { idempotency_key: string; checkout: object }
+        sent.push(checkout)
         checkouts[key] ??= { status: "PENDING", updated_at: new Date().toISOString() }
         return HttpResponse.json({ checkout: { id: key, ...checkouts[key] } })
       }),
@@ -494,16 +497,28 @@ describe("the Square Terminal", () => {
     )
   })
 
-  it("shows the attendee's name on the Terminal and checks them in once they pay", async () => {
+  it("asks the Terminal for a card right away and checks them in once they pay", async () => {
     const { id, reader } = await charge()
     expect(reader).toBe("terminal")
-    expect(lines).toEqual([{ name: "Ada Lovelace · General", quantity: "1", base_price_money: { amount: 1500, currency: "USD" }, note: `door:${id}` }])
+    const money = { amount: 1500, currency: "USD" }
+    expect(sent).toEqual([
+      { location_id: "door", line_items: [{ name: "Ada Lovelace · Sweater Weather Swing", quantity: "1", base_price_money: money }] },
+      expect.objectContaining({ amount_money: money, device_options: expect.objectContaining({ show_itemized_cart: false }) }),
+    ])
     expect(await ask(id)).toEqual({ status: "pending", reader: "terminal", ahead: 0, onReader: true })
     Object.assign(await checkoutOf(id), { status: "COMPLETED", payment_ids: ["square-1"] })
     expect(await ask(id)).toMatchObject({ status: "paid" })
     expect(await isCheckedIn()).toBe(true)
     // The payment sync finds the same sale later and leaves it as it is.
-    payments = [squarePayment(id)]
+    payments = [{ ...squarePayment(), order_id: (await env.EVENTS_DB.prepare("SELECT orderId FROM door_charges WHERE id = ?").bind(id).first<string>("orderId"))! }]
+    await syncPayments(env)
+    expect(await env.EVENTS_DB.prepare("SELECT status, paymentId FROM door_charges WHERE id = ?").bind(id).first()).toEqual({ status: "card", paymentId: "square-1" })
+  })
+
+  it("checks someone in when the payment sync finds their Terminal sale first", async () => {
+    const { id } = await charge()
+    await ask(id)
+    payments = [{ ...squarePayment(), order_id: `order-${await checkoutKey(id)}` }]
     await syncPayments(env)
     expect(await env.EVENTS_DB.prepare("SELECT status, paymentId FROM door_charges WHERE id = ?").bind(id).first()).toEqual({ status: "card", paymentId: "square-1" })
   })
@@ -515,7 +530,7 @@ describe("the Square Terminal", () => {
     expect(await ask(second.id)).toEqual({ status: "pending", reader: "terminal", ahead: 1, onReader: false })
     Object.assign(await checkoutOf(first.id), { status: "COMPLETED", payment_ids: ["square-1"] })
     expect(await ask(second.id)).toEqual({ status: "pending", reader: "terminal", ahead: 0, onReader: true })
-    expect(lines.map((line) => line.name)).toEqual(["Ada Lovelace · General", "Bob Ross · General"])
+    expect(sent.flatMap((body) => (body as { line_items?: { name: string }[] }).line_items?.map((line) => line.name) ?? [])).toEqual(["Ada Lovelace · Sweater Weather Swing", "Bob Ross · Sweater Weather Swing"])
   })
 
   it("moves charges to the iPhone when the Terminal doesn't show them", async () => {

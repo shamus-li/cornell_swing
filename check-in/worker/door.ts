@@ -7,7 +7,7 @@ import type { CardReader } from "../../src/events/finance"
 // Tickets at the door. A check-in at a paid event waits here until the attendee picks a ticket and pays,
 // and a ticket covering several days checks them in on that many of the event's days without paying again.
 export type DoorStatus = "pending" | "card" | "cash" | "free" | "waived" | "canceled"
-export type DoorCharge = { id: string; eventId: string; sessionDate: string; email: string; memberId: string | null; attendee: string; ticketName: string; amount: number; days: number; status: DoorStatus; paymentId: string | null; tappedAt: string | null; createdAt: string; reader: CardReader; checkoutKey: string | null; checkoutId: string | null; sentAt: string | null; cancelAsked: "laptop" | "fallback" | null }
+export type DoorCharge = { id: string; eventId: string; sessionDate: string; email: string; memberId: string | null; attendee: string; ticketName: string; amount: number; days: number; status: DoorStatus; paymentId: string | null; tappedAt: string | null; createdAt: string; reader: CardReader; checkoutKey: string | null; checkoutId: string | null; orderId: string | null; sentAt: string | null; cancelAsked: "laptop" | "fallback" | null }
 
 const SETTLED = "('card', 'cash', 'free', 'waived')"
 // Whether charge c is for this person, given SQL parameters holding their Member ID and email. People can share an
@@ -65,6 +65,21 @@ export async function openCardCharge(env: Env, session: EventSession, attendee: 
       .bind(crypto.randomUUID(), session.id, session.sessionDate, attendee.email, attendee.memberId, JSON.stringify(attendee), ticket.name, ticket.amount, ticket.days, now, reader),
   ])
   return inserted.results[0]
+}
+
+// How a door sale reads in Square: who paid and for which event.
+export async function saleName(env: Env, charge: DoorCharge): Promise<string> {
+  const name = (JSON.parse(charge.attendee) as Attendee).name
+  const event = await env.EVENTS_DB.prepare("SELECT title FROM events WHERE id = ?").bind(charge.eventId).first<string>("title")
+  return event ? `${name} · ${event}` : name
+}
+
+// The charge a Square payment is for. Its order says so when the site made the order or heard Square's return. If the
+// return never came, it's the latest charge of the same amount someone tapped in the ten minutes before.
+export async function chargeForPayment(env: Env, orderId: string | undefined, amount: number, paidAt: number): Promise<DoorCharge | null> {
+  const ordered = orderId ? await env.EVENTS_DB.prepare("SELECT * FROM door_charges WHERE orderId = ?").bind(orderId).first<DoorCharge>() : null
+  return ordered ?? env.EVENTS_DB.prepare("SELECT * FROM door_charges WHERE reader = 'phone' AND amount = ?1 AND tappedAt BETWEEN ?2 AND ?3 AND (status = 'pending' OR (status = 'card' AND paymentId IS NULL AND orderId IS NULL)) ORDER BY tappedAt DESC LIMIT 1")
+    .bind(amount, new Date(paidAt - 10 * 60_000).toISOString(), new Date(paidAt).toISOString()).first<DoorCharge>()
 }
 
 export const findCharge = (env: Env, id: string) =>

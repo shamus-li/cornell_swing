@@ -14,7 +14,7 @@ import {
 } from "../src/lib/checkin"
 import type { CheckinStats } from "../src/lib/member-search"
 import { cachedMembers, searchCachedMembers, storeCheckinStats, storeMemberCache } from "./cache"
-import { cancelCharge, findCharge, findTicket, isVerifying, justPaidCharges, openCardCharge, queuedCharges, settleAtDoor, settleCardCharge, ticketsToOffer, useHeldTicket, volunteerTicket, type DoorCharge } from "./door"
+import { cancelCharge, findCharge, findTicket, isVerifying, justPaidCharges, openCardCharge, queuedCharges, saleName, settleAtDoor, settleCardCharge, ticketsToOffer, useHeldTicket, volunteerTicket, type DoorCharge } from "./door"
 import { eventAtSheetTimestamp, eventChoices, findCheckinEvent, type EventSession } from "./events"
 import {
   type CheckinRow,
@@ -236,7 +236,7 @@ async function handleDoor(request: Request, env: Env, path: string, timestamp = 
     return json({
       applicationId: env.SQUARE_APPLICATION_ID,
       justPaid: (await justPaidCharges(env)).map(firstName),
-      charges: charges.map((charge) => ({ id: charge.id, label: (JSON.parse(charge.attendee) as Attendee).name, ticketName: charge.ticketName, amount: charge.amount, createdAt: charge.createdAt, verifying: isVerifying(charge) })),
+      charges: await Promise.all(charges.map(async (charge) => ({ id: charge.id, label: (JSON.parse(charge.attendee) as Attendee).name, ticketName: charge.ticketName, amount: charge.amount, note: await saleName(env, charge), createdAt: charge.createdAt, verifying: isVerifying(charge) }))),
     })
   }
   if (path === "charges" && request.method === "POST") {
@@ -283,7 +283,9 @@ async function handleDoor(request: Request, env: Env, path: string, timestamp = 
     return json({ success: true })
   }
   if (match[2] === "return" && request.method === "POST") {
-    const { ok } = (await request.json()) as { ok?: boolean }
+    const { ok, orderId } = (await request.json()) as { ok?: boolean; orderId?: unknown }
+    // Square's sale ID is its order's ID, which the payment sync matches the payment by.
+    if (ok && typeof orderId === "string" && orderId.length <= 100) await env.EVENTS_DB.prepare("UPDATE door_charges SET orderId = ? WHERE id = ? AND paymentId IS NULL").bind(orderId, charge.id).run()
     if (!ok) await env.EVENTS_DB.prepare("UPDATE door_charges SET tappedAt = NULL WHERE id = ? AND status = 'pending'").bind(charge.id).run()
     else if (charge.status === "pending") await settleCardCharge(env, charge, null, timestamp)
     const current = (await findCharge(env, charge.id))!

@@ -8,7 +8,7 @@ const POLL_MS = 2000
 // How long a tab returning from Square waits to hear from the open list before becoming the list itself.
 const ANSWER_MS = 400
 
-type QueuedCharge = { id: string; label: string; ticketName: string; amount: number; createdAt: string; verifying: boolean }
+type QueuedCharge = { id: string; label: string; ticketName: string; amount: number; note: string; createdAt: string; verifying: boolean }
 type Queue = { applicationId: string; charges: QueuedCharge[]; justPaid: string[] }
 
 const channel = new BroadcastChannel("door-queue")
@@ -19,7 +19,7 @@ const squareUrl = (applicationId: string, charge: QueuedCharge) =>
     callback_url: `${window.location.origin}/check-in/door/`,
     client_id: applicationId,
     version: "1.3",
-    notes: `door:${charge.id} ${charge.label} ${charge.ticketName}`,
+    notes: charge.note,
     state: charge.id,
     options: { supported_tender_types: ["CREDIT_CARD"], auto_return: true, skip_receipt: true },
   }))}`
@@ -55,8 +55,8 @@ export default function Door() {
     }
     returning.current = null
     void (async () => {
-      const { state, status } = JSON.parse(data) as { state?: string; status?: string }
-      if (state) await fetch(`/check-in/api/door/charges/${state}/return`, { method: "POST", keepalive: true, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ok: status === "ok" }) }).catch(console.error)
+      const { state, status, transaction_id: orderId } = JSON.parse(data) as { state?: string; status?: string; transaction_id?: string }
+      if (state) await fetch(`/check-in/api/door/charges/${state}/return`, { method: "POST", keepalive: true, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ok: status === "ok", orderId }) }).catch(console.error)
       channel.onmessage = ({ data: message }) => { if (message === "here") window.close() }
       channel.postMessage("returned")
       window.setTimeout(() => {

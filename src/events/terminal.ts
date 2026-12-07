@@ -1,5 +1,4 @@
-import type { Attendee } from '../../check-in/src/lib/checkin'
-import { settleCardCharge, type DoorCharge } from '../../check-in/worker/door'
+import { saleName, settleCardCharge, type DoorCharge } from '../../check-in/worker/door'
 import type { CardReader, SquareFeed } from './finance'
 import { logError } from './logging'
 import { VERSION } from './square'
@@ -107,14 +106,16 @@ async function sendToPhone(env: Env, reason: string, error?: unknown): Promise<v
 // after a lost answer get the same order and checkout back.
 async function sendCheckout(env: Env, row: Connection, charge: DoorCharge, key: string): Promise<void> {
   const money = { amount: charge.amount, currency: 'USD' }
-  const name = (JSON.parse(charge.attendee) as Attendee).name
   const { order } = await square<{ order: { id: string } }>(env, row.accessToken, '/v2/orders', {
     idempotency_key: `order-${key}`,
-    order: { location_id: row.locationId, line_items: [{ name: `${name} · ${charge.ticketName}`, quantity: '1', base_price_money: money, note: `door:${charge.id}` }] },
+    order: { location_id: row.locationId, line_items: [{ name: await saleName(env, charge), quantity: '1', base_price_money: money }] },
   })
+  // The payment sync finds the charge by its order.
+  await env.EVENTS_DB.prepare('UPDATE door_charges SET orderId = ? WHERE id = ?').bind(order.id, charge.id).run()
+  // Goes straight to asking for a card.
   const { checkout } = await square<{ checkout: Checkout }>(env, row.accessToken, '/v2/terminals/checkouts', {
     idempotency_key: key,
-    checkout: { amount_money: money, order_id: order.id, device_options: { device_id: row.deviceId, skip_receipt_screen: true, show_itemized_cart: true } },
+    checkout: { amount_money: money, order_id: order.id, device_options: { device_id: row.deviceId, skip_receipt_screen: true, show_itemized_cart: false } },
   })
   await env.EVENTS_DB.prepare('UPDATE door_charges SET checkoutId = ? WHERE id = ? AND checkoutKey = ?').bind(checkout.id, charge.id, key).run()
 }
@@ -216,7 +217,7 @@ export async function sendCharge(env: Env, cents: number, item: string): Promise
     })
     const { checkout } = await square<{ checkout: Checkout }>(env, row.accessToken, '/v2/terminals/checkouts', {
       idempotency_key: key,
-      checkout: { amount_money: money, order_id: order.id, device_options: { device_id: row.deviceId, skip_receipt_screen: true, show_itemized_cart: true } },
+      checkout: { amount_money: money, order_id: order.id, device_options: { device_id: row.deviceId, skip_receipt_screen: true, show_itemized_cart: false } },
     })
     return { id: checkout.id }
   })

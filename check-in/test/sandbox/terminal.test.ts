@@ -77,6 +77,13 @@ describe.skipIf(!token)("the door's card flow in Square's sandbox", () => {
     const id = await chargeOn(APPROVES)
     expect(await waitForTerminal(id)).toMatchObject({ status: "paid" })
     expect(await env.EVENTS_DB.prepare("SELECT status FROM door_charges WHERE id = ?").bind(id).first("status")).toBe("card")
+    // The sale reads as who paid and for which event, on the order the site matches the payment by.
+    const square = async (path: string) => (await fetch(`${env.SQUARE_API}${path}`, { headers: { Authorization: `Bearer ${token}` } })).json()
+    const paymentId = await env.EVENTS_DB.prepare("SELECT paymentId FROM door_charges WHERE id = ?").bind(id).first<string>("paymentId")
+    const { payment } = (await square(`/v2/payments/${paymentId}`)) as { payment: { order_id: string } }
+    expect(payment.order_id).toBe(await env.EVENTS_DB.prepare("SELECT orderId FROM door_charges WHERE id = ?").bind(id).first("orderId"))
+    const { order } = (await square(`/v2/orders/${payment.order_id}`)) as { order: { line_items: { name: string }[] } }
+    expect(order.line_items.map((line) => line.name)).toEqual(["Ada Lovelace · Sandbox test"])
   }, 120_000)
 
   it("goes back to the payment choice when the buyer cancels on the Terminal", async () => {
