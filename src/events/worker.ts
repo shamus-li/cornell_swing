@@ -13,7 +13,7 @@ import { isValidEmail } from '../lib/email'
 import { buildCampusGroups, campusGroupsKey, summarizeCampusGroups, type CampusGroupsData } from './campusgroups'
 import { academicYearStart, formatEventDate, formatEventLocation, formatEventTime, formatLessonSchedule, hasEventDetails, isUpcoming, todayInNewYork, validateEvent, validateRSVP, type EventRecord, type ManagedEvent, type RSVP } from './model'
 import { connectSquare, disconnectSquare, fileNow, squareConnectUrl } from './square'
-import { chooseReader, manualCharge, sendCharge, squareFeed, startPairing, TerminalError, unpair } from './terminal'
+import { chooseReader, manualCharge, sendCharge, squareFeed, startPairing, TerminalError, terminalHealth, unpair } from './terminal'
 import { eventActivity, financeOverview, linkSheetRow, saveCampusGroupsTransactions } from './finance-data'
 import { listGroupNames, listOutsideEvents, saveOutsideEvent, validateEventRequest, validateOutsideEvent } from './outside'
 import { listFeeds, readFeeds, validateFeed } from './feeds'
@@ -288,6 +288,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (method !== 'DELETE') throw new HttpError(405, 'Method not allowed.')
     return json(await unpair(env))
   }
+  if (path === '/manage/api/square/terminal/health' && method === 'GET') return json(await terminalHealth(env))
   if (path === '/manage/api/square/terminal/charge' && method === 'POST') {
     const body = await readBody(request) as { amount?: unknown; item?: unknown }
     const cents = Math.round(Number(body?.amount) * 100)

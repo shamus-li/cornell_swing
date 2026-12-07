@@ -50,7 +50,7 @@ import { isRecord } from "./util"
 import { loadWaiverForm, readWaiver, submitWaiver, WAIVER_FORM_URL, WaiverFormChanged, waiverEventName } from "./waiver"
 import { generalRiskTag } from "../../src/events/campusgroups"
 import { sendUnsentCash, syncPayments } from "../../src/events/square"
-import { advanceTerminal, cancelOnTerminal, placeInLine, readerForCharges } from "../../src/events/terminal"
+import { advanceTerminal, cancelOnTerminal, placeInLine, readerForCharges, terminalHealth } from "../../src/events/terminal"
 import { campusGroupsKey, type CampusGroupsData } from "../../src/events/campusgroups"
 
 export { CheckinGuard } from "./checkin-guard"
@@ -239,6 +239,11 @@ async function handleDoor(request: Request, env: Env, path: string, timestamp = 
       charges: await Promise.all(charges.map(async (charge) => ({ id: charge.id, label: (JSON.parse(charge.attendee) as Attendee).name, ticketName: charge.ticketName, amount: charge.amount, note: await saleName(env, charge), createdAt: charge.createdAt, verifying: isVerifying(charge) }))),
     })
   }
+  // The payment choice pings the Terminal, so it has answered by the time someone chooses card.
+  if (path === "terminal" && request.method === "POST") {
+    if (await readerForCharges(env) === "terminal") await terminalHealth(env)
+    return json({ success: true })
+  }
   if (path === "charges" && request.method === "POST") {
     const { ticketId } = (await request.clone().json().catch(() => ({}))) as { ticketId?: unknown }
     const attendee = await readCheckinAttendee(request, env)
@@ -251,9 +256,12 @@ async function handleDoor(request: Request, env: Env, path: string, timestamp = 
     if (await env.CHECKIN_GUARD.getByName(event.sessionDate).isCheckedIn(attendee, event.id)) {
       return json({ message: "Already checked in", next: await nextSteps(env, attendee) }, 409)
     }
-    const charge = await openCardCharge(env, event, attendee, ticket, await readerForCharges(env))
+    // A Terminal that hasn't answered its ping sends the charge straight to the iPhone.
+    const reader = await readerForCharges(env)
+    const unreachable = reader === "terminal" && (await terminalHealth(env))?.state === "not responding"
+    const charge = await openCardCharge(env, event, attendee, ticket, unreachable ? "phone" : reader)
     if (charge.reader === "terminal") await advanceTerminal(env)
-    return json({ id: charge.id, amount: charge.amount, reader: charge.reader }, 201)
+    return json({ id: charge.id, amount: charge.amount, reader: charge.reader, ...(unreachable && { unreachable }) }, 201)
   }
   if (path === "settle" && request.method === "POST") {
     const { id, method, ticketId } = (await request.clone().json().catch(() => ({}))) as { id?: unknown; method?: unknown; ticketId?: unknown }

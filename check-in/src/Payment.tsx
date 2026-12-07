@@ -10,8 +10,8 @@ const POLL_MS = 2000
 
 type SettleMethod = "cash" | "free" | "waived"
 // Where a card charge stands. On the Terminal, ahead counts the people paying before them, including whoever the
-// Terminal is showing.
-type Card = { reader: "phone" } | { reader: "terminal"; ahead: number; onReader: boolean; canceling: boolean }
+// Terminal is showing. unreachable marks a charge sent to the iPhone because the Terminal didn't answer.
+type Card = { reader: "phone"; unreachable?: boolean } | { reader: "terminal"; ahead: number; onReader: boolean; canceling: boolean }
 
 async function post(path: string, eventId: string | null, body: unknown): Promise<Response> {
   return fetch(`/check-in/api/door/${path}${eventQuery(eventId)}`, {
@@ -41,6 +41,11 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
   // Sent with cash, free and volunteer check-ins, so retrying after a lost response can't record them twice.
   const settleId = useRef(crypto.randomUUID())
 
+  // Pings the Terminal while they choose, so the site knows whether it answers by the time they choose card.
+  useEffect(() => {
+    if (ticket && !method) void post("terminal", eventId, {}).catch(console.error)
+  }, [ticket, method, eventId])
+
   useEffect(() => {
     if (!chargeId) return
     const interval = window.setInterval(async () => {
@@ -56,7 +61,7 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
           setCard(null)
           setMethod(null)
           if (!leaving.current) setFailed(true)
-        } else if (payload.reader === "phone") setCard({ reader: "phone" })
+        } else if (payload.reader === "phone") setCard((current) => ({ reader: "phone", unreachable: current?.reader === "terminal" || (current?.reader === "phone" && current.unreachable) }))
         else if (payload.reader === "terminal") setCard({ reader: "terminal", ahead: payload.ahead ?? 0, onReader: !!payload.onReader, canceling: payload.status === "canceling" })
       } catch (error) {
         console.error(error)
@@ -73,9 +78,9 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
       const response = await post("charges", eventId, { ...attendee, ticketId: chosen.id })
       if (response.status === 409) return onPaid(((await response.json()) as { next?: NextSteps }).next ?? null)
       if (!response.ok) throw new Error(`Charge failed with ${response.status}`)
-      const charge = (await response.json()) as { id: string; reader: "phone" | "terminal" }
+      const charge = (await response.json()) as { id: string; reader: "phone" | "terminal"; unreachable?: boolean }
       leaving.current = false
-      setCard(charge.reader === "phone" ? { reader: "phone" } : { reader: "terminal", ahead: 0, onReader: false, canceling: false })
+      setCard(charge.reader === "phone" ? { reader: "phone", unreachable: charge.unreachable } : { reader: "terminal", ahead: 0, onReader: false, canceling: false })
       setChargeId(charge.id)
       setMethod("card")
     } catch (error) {
@@ -167,7 +172,7 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
       <main className={main}>
         <div>
           <h1 className={heading}>Almost there, {attendee.name.split(/\s+/)[0]}!</h1>
-          <p className="mt-2 text-lg text-muted-foreground">Please complete payment on the phone.</p>
+          <p className="mt-2 text-lg text-muted-foreground">{card?.reader === "phone" && card.unreachable ? "The card reader isn’t responding. " : ""}Please complete payment on the phone.</p>
         </div>
         <div className="flex flex-col gap-3">
           <Button variant="outline" className={largeButtonClass} onClick={() => void backFromCard()}>Pay another way</Button>

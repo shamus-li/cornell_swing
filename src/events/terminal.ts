@@ -13,9 +13,13 @@ const PICKUP_MS = 15_000
 const CHECK_EVERY_MS = 1_500
 // How long a card charge waits in line, matching the iPhone's list.
 const QUEUE_MS = 30 * 60_000
+// How often the site pings the Terminal, and how long it gets to answer before it counts as not responding.
+const PING_EVERY_MS = 60_000
+const ANSWER_MS = 10_000
 
 type Connection = { accessToken: string; deviceId: string | null; locationId: string | null; pairingCodeId: string | null; reader: CardReader }
 type DeviceCode = { id: string; code: string; status: 'UNKNOWN' | 'UNPAIRED' | 'PAIRED' | 'EXPIRED'; device_id?: string; location_id?: string; pair_by: string }
+type Ping = { status: Checkout['status']; device_metadata?: { battery_percentage?: string; charging_state?: string } }
 type Checkout = { id: string; status: 'PENDING' | 'IN_PROGRESS' | 'CANCEL_REQUESTED' | 'CANCELED' | 'COMPLETED'; cancel_reason?: string; payment_ids?: string[]; updated_at: string }
 
 // Square answered and refused. status 401 or 403 means the connection was made before the site asked for the Terminal.
@@ -75,7 +79,7 @@ export async function startPairing(env: Env): Promise<SquareFeed> {
 
 // The Terminal stays signed in, but the site stops sending it charges.
 export async function unpair(env: Env): Promise<SquareFeed> {
-  await env.EVENTS_DB.prepare("UPDATE square_connection SET deviceId = NULL, locationId = NULL, pairingCodeId = NULL, reader = 'phone'").run()
+  await env.EVENTS_DB.prepare("UPDATE square_connection SET deviceId = NULL, locationId = NULL, pairingCodeId = NULL, reader = 'phone', pingId = NULL, pingSentAt = NULL, seenAt = NULL, battery = NULL, charging = NULL").run()
   return squareFeed(env)
 }
 
@@ -101,8 +105,7 @@ async function sendToPhone(env: Env, reason: string, error?: unknown): Promise<v
   ])
 }
 
-// Puts a charge on the Terminal. The order carries the attendee's name, which the Terminal shows above the amount, and the
-// charge's ID, which lets the payment sync match the sale if no laptop is still asking about it. The keys make a retry
+// Puts a charge on the Terminal. The order's item reads as the attendee and event in Square, and the keys make a retry
 // after a lost answer get the same order and checkout back.
 async function sendCheckout(env: Env, row: Connection, charge: DoorCharge, key: string): Promise<void> {
   const money = { amount: charge.amount, currency: 'USD' }
@@ -115,7 +118,7 @@ async function sendCheckout(env: Env, row: Connection, charge: DoorCharge, key: 
   // Goes straight to asking for a card.
   const { checkout } = await square<{ checkout: Checkout }>(env, row.accessToken, '/v2/terminals/checkouts', {
     idempotency_key: key,
-    checkout: { amount_money: money, order_id: order.id, device_options: { device_id: row.deviceId, skip_receipt_screen: true, show_itemized_cart: false } },
+    checkout: { amount_money: money, order_id: order.id, device_options: quickCheckout(row.deviceId) },
   })
   await env.EVENTS_DB.prepare('UPDATE door_charges SET checkoutId = ? WHERE id = ? AND checkoutKey = ?').bind(checkout.id, charge.id, key).run()
 }
@@ -135,6 +138,7 @@ async function checkActive(env: Env, row: Connection, charge: DoorCharge): Promi
     return
   }
   const { checkout } = await square<{ checkout: Checkout }>(env, row.accessToken, `/v2/terminals/checkouts/${charge.checkoutId}`)
+  if (checkout.status === 'IN_PROGRESS' || checkout.status === 'COMPLETED') await env.EVENTS_DB.prepare('UPDATE square_connection SET seenAt = ?').bind(new Date().toISOString()).run()
   const done = env.EVENTS_DB.prepare('UPDATE door_charges SET checkoutKey = NULL, cancelAsked = NULL WHERE id = ?').bind(charge.id)
   if (checkout.status === 'COMPLETED') {
     // A charge canceled some other way is left for the payment sync, which alerts an officer.
@@ -217,7 +221,7 @@ export async function sendCharge(env: Env, cents: number, item: string): Promise
     })
     const { checkout } = await square<{ checkout: Checkout }>(env, row.accessToken, '/v2/terminals/checkouts', {
       idempotency_key: key,
-      checkout: { amount_money: money, order_id: order.id, device_options: { device_id: row.deviceId, skip_receipt_screen: true, show_itemized_cart: false } },
+      checkout: { amount_money: money, order_id: order.id, device_options: quickCheckout(row.deviceId) },
     })
     return { id: checkout.id }
   })
@@ -229,4 +233,52 @@ export async function manualCharge(env: Env, id: string, cancel = false): Promis
   const path = `/v2/terminals/checkouts/${encodeURIComponent(id)}`
   const { checkout } = await onTerminal(() => square<{ checkout: Checkout }>(env, row.accessToken, cancel ? `${path}/cancel` : path, cancel ? {} : undefined))
   return { status: checkout.status }
+}
+
+// Goes straight to the card: no cart review, tip, signature or receipt screens.
+const quickCheckout = (device_id: string | null) => ({ device_id, skip_receipt_screen: true, show_itemized_cart: false, collect_signature: false, tip_settings: { allow_tipping: false } })
+
+// Whether the Terminal is on and online, from pinging it. Each call checks the ping that's out and sends a new one once a
+// minute has passed, abandoning one that never got an answer. A Terminal that just showed a charge counts as ready, since
+// it may not answer pings meanwhile. 'unknown' means Square itself couldn't be asked.
+export type TerminalHealth = { state: 'ready'; battery: number | null; charging: boolean } | { state: 'checking' | 'not responding' | 'unknown' }
+type HealthRow = { accessToken: string; deviceId: string | null; pingId: string | null; pingSentAt: string | null; seenAt: string | null; battery: number | null; charging: number | null }
+
+export async function terminalHealth(env: Env): Promise<TerminalHealth | null> {
+  const read = () => env.EVENTS_DB.prepare('SELECT accessToken, deviceId, pingId, pingSentAt, seenAt, battery, charging FROM square_connection').first<HealthRow>()
+  const row = await read()
+  if (!row?.deviceId) return null
+  const now = Date.now()
+  try {
+    // A ping older than its one-minute deadline is abandoned for the next one.
+    if (row.pingId && now - Date.parse(row.pingSentAt ?? '') < PING_EVERY_MS) {
+      const { action } = await square<{ action: Ping }>(env, row.accessToken, `/v2/terminals/actions/${encodeURIComponent(row.pingId)}`)
+      const battery = Number.parseInt(action.device_metadata?.battery_percentage ?? '', 10)
+      if (action.status === 'COMPLETED') await env.EVENTS_DB.prepare('UPDATE square_connection SET pingId = NULL, seenAt = ?, battery = ?, charging = ? WHERE pingId = ?')
+        .bind(new Date(now).toISOString(), Number.isFinite(battery) ? battery : null, action.device_metadata?.charging_state === 'CHARGING' ? 1 : 0, row.pingId).run()
+      else if (action.status === 'CANCELED') await env.EVENTS_DB.prepare('UPDATE square_connection SET pingId = NULL WHERE pingId = ?').bind(row.pingId).run()
+    }
+    // One request at a time sends the next ping. If Square refuses it, the next call tries again.
+    const sentAt = new Date(now).toISOString()
+    const claimed = await env.EVENTS_DB.prepare('UPDATE square_connection SET pingSentAt = ?1 WHERE pingSentAt IS NULL OR pingSentAt < ?2 RETURNING 1').bind(sentAt, new Date(now - PING_EVERY_MS).toISOString()).first()
+    if (claimed) {
+      try {
+        const { action } = await square<{ action: { id: string } }>(env, row.accessToken, '/v2/terminals/actions', { idempotency_key: crypto.randomUUID(), action: { device_id: row.deviceId, type: 'PING', deadline_duration: 'PT1M' } })
+        await env.EVENTS_DB.prepare('UPDATE square_connection SET pingId = ? WHERE pingSentAt = ?').bind(action.id, sentAt).run()
+      } catch (error) {
+        await env.EVENTS_DB.prepare('UPDATE square_connection SET pingSentAt = ?1 WHERE pingSentAt = ?2').bind(row.pingSentAt, sentAt).run()
+        throw error
+      }
+    }
+  } catch (error) {
+    logError('Square Terminal ping failed', error)
+    return { state: 'unknown' }
+  }
+  const latest = (await read())!
+  const ready: TerminalHealth = { state: 'ready', battery: latest.battery, charging: latest.charging === 1 }
+  const seen = latest.seenAt ? Date.parse(latest.seenAt) : 0
+  const sent = latest.pingSentAt ? Date.parse(latest.pingSentAt) : now
+  if (seen >= sent || now - seen < 30_000) return ready
+  if (now - sent < ANSWER_MS) return now - seen < 2 * PING_EVERY_MS ? ready : { state: 'checking' }
+  return { state: 'not responding' }
 }

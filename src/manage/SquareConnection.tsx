@@ -3,13 +3,14 @@ import { Button } from "../components/ui/button"
 import { Input } from "../components/ui/input"
 import { ToggleChoice, ToggleGroupItem } from "../components/ui/toggle-group"
 import type { CardReader, SquareFeed } from "../events/finance"
-import type { ManualCharge } from "../events/terminal"
+import type { ManualCharge, TerminalHealth } from "../events/terminal"
 import { api, errorMessage } from "./api"
 import { ConfirmButton } from "./ConfirmButton"
 import { PriceInput } from "./PriceInput"
 
 const PAIRING_POLL_MS = 3000
 const CHARGE_POLL_MS = 2000
+const HEALTH_POLL_MS = 5000
 // How long the Terminal gets to show a charge before the officer is told to check it.
 const PICKUP_MS = 15_000
 const ENDED = ["CANCELED", "COMPLETED"]
@@ -26,6 +27,13 @@ function chargeNote({ amount, sentAt, status }: Charge): string {
   if (status === "IN_PROGRESS") return `Waiting for payment of $${amount} on the Terminal.`
   return Date.now() - sentAt > PICKUP_MS ? "The Terminal hasn’t shown the charge. Check that it’s on and online." : `Sending $${amount} to the Terminal…`
 }
+// Whether the Terminal answered the site's last ping, in short for the row and in full in the open panel.
+function healthNote(health: TerminalHealth, full = false): string {
+  if (health.state === "ready") return ["Ready", health.battery !== null && `Battery ${health.battery}%`, health.charging && "Charging"].filter(Boolean).join(" · ")
+  if (health.state === "checking") return "Checking…"
+  if (health.state === "unknown") return full ? "Square couldn’t be reached to check the Terminal." : "Couldn’t check"
+  return full ? "Not responding. Check that it’s on and online." : "Not responding"
+}
 const time = (iso: string) => new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
 
 // The club's Square account, which the site reads payments from, and the door's Square Terminal.
@@ -37,6 +45,7 @@ export function SquareConnection() {
   const [amount, setAmount] = useState("")
   const [item, setItem] = useState("")
   const [charge, setCharge] = useState<Charge | null>(null)
+  const [health, setHealth] = useState<TerminalHealth | null>(null)
   const pairing = typeof data?.terminal === "object" && data.terminal !== null
 
   useEffect(() => {
@@ -53,6 +62,16 @@ export function SquareConnection() {
     const interval = window.setInterval(() => void api<SquareFeed>("/square").then(setData).catch((err: unknown) => setError(errorMessage(err))), PAIRING_POLL_MS)
     return () => window.clearInterval(interval)
   }, [pairing])
+
+  // Pings the Terminal while it's paired and Settings is open.
+  const paired = data?.terminal === "paired"
+  useEffect(() => {
+    if (!paired) return setHealth(null)
+    const check = () => void api<TerminalHealth | null>("/square/terminal/health").then(setHealth).catch(console.error)
+    check()
+    const interval = window.setInterval(check, HEALTH_POLL_MS)
+    return () => window.clearInterval(interval)
+  }, [paired])
 
   // Follows the charge until the Terminal cancels it or someone pays it.
   useEffect(() => {
@@ -99,7 +118,7 @@ export function SquareConnection() {
   }
 
   const terminal = data?.terminal
-  const summary = terminal === "paired" ? (data!.reader === "terminal" ? "Takes card payments at the door" : "Paired · card payments go to the iPhone")
+  const summary = terminal === "paired" ? (data!.reader === "phone" ? "Paired · card payments go to the iPhone" : health ? healthNote(health) : "Paired")
     : terminal ? "Waiting for the code on the Terminal" : "Not paired"
 
   return <section className="sheet-connection" aria-labelledby="square-title">
@@ -124,6 +143,7 @@ export function SquareConnection() {
                 {terminal === null && <p className="event-note">Sign out on the Terminal first, then pair it here.</p>}
                 {terminal && terminal !== "paired" && <div role="status"><p className="event-note">On the Terminal’s sign-in screen, choose Device Code and enter this code by {time(terminal.pairBy)}.</p><p className="event-stat">{terminal.code}</p></div>}
                 {terminal === "paired" && <>
+                  {health && <p className={health.state === "not responding" ? "event-error" : "event-note"} role="status">{healthNote(health, true)}</p>}
                   <div className="editor-row"><span id="square-reader">Payments</span>
                     <div><ToggleChoice variant="segmented" aria-labelledby="square-reader" value={data.reader} disabled={busy} onValueChange={reader => void change("/square/reader", { method: "PUT", body: JSON.stringify({ reader: reader as CardReader }) })}>
                       <ToggleGroupItem value="terminal">Square Terminal</ToggleGroupItem>

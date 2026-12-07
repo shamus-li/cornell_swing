@@ -86,6 +86,8 @@ const checkedIn = new Set<string>()
 const priced = new URLSearchParams(window.location.search).has("priced")
 const justPaid = new URLSearchParams(window.location.search).has("paid") ? ["Ada"] : []
 const terminal = new URLSearchParams(window.location.search).has("terminal")
+// With &unreachable, the Terminal doesn't answer its ping, so card charges go to the iPhone.
+const unreachable = terminal && new URLSearchParams(window.location.search).has("unreachable")
 const declined = new URLSearchParams(window.location.search).has("declined")
 // How many times the laptop has asked about each Terminal charge, and the ones it asked to cancel.
 const terminalPolls = new Map<string, number>()
@@ -137,9 +139,10 @@ async function respond(url: string, init: RequestInit = {}): Promise<Response> {
     const id = `mock-${doorCharges.size + 1}`
     const ticket = MOCK_TICKETS.find((option) => option.id === body.ticketId) ?? MOCK_TICKETS[0]
     doorCharges.set(id, { id, body, ticketName: ticket.name, amount: ticket.amount, createdAt: new Date().toISOString(), verifying: false })
-    if (terminal) terminalPolls.set(id, 0)
-    return json({ id, amount: ticket.amount, reader: terminal ? "terminal" : "phone" }, 201)
+    if (terminal && !unreachable) terminalPolls.set(id, 0)
+    return json({ id, amount: ticket.amount, reader: terminal && !unreachable ? "terminal" : "phone", ...(unreachable && { unreachable }) }, 201)
   }
+  if (path.endsWith("api/door/terminal")) return json({ success: true })
   if (path.endsWith("api/door/settle")) {
     await wait(300)
     checkedIn.add(checkinKey)

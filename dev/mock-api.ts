@@ -105,6 +105,7 @@ async function respond(req: IncomingMessage, path: string): Promise<object | nul
     if (method === "DELETE") testChecks = -1
     return { status: testChecks < 0 ? "CANCELED" : ++testChecks > 2 ? "IN_PROGRESS" : "PENDING" }
   }
+  if (route === "/square/terminal/health") return squareFeed.terminal === "paired" ? { state: "ready", battery: 82, charging: false } : null
   if (route === "/square/reader") return (squareFeed = { ...squareFeed, reader: (await body(req)).reader })
   if (route === "/finance") return financeData
   if (route === "/finance/file") return financeData

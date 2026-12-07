@@ -8,6 +8,7 @@ import { storeMemberCache } from "../worker/cache"
 import { eventChoices, findSession } from "../worker/events"
 import { dateKeyInTimeZone, timestampForSheet } from "../worker/google"
 import { syncPayments } from "../../src/events/square"
+import { terminalHealth } from "../../src/events/terminal"
 import { resetEventsDb } from "./events-db"
 import { network } from "./network"
 
@@ -482,6 +483,9 @@ describe("the Square Terminal", () => {
         sent.push(order)
         return HttpResponse.json({ order: { id: key } })
       }),
+      // The Terminal is pinged as charges are made, and these tests leave it unanswered.
+      http.post("https://connect.squareup.com/v2/terminals/actions", () => HttpResponse.json({ action: { id: "ping-0", status: "PENDING" } })),
+      http.get("https://connect.squareup.com/v2/terminals/actions/:id", () => HttpResponse.json({ action: { status: "PENDING" } })),
       http.post("https://connect.squareup.com/v2/terminals/checkouts", async ({ request }) => {
         if (refuse) return HttpResponse.json({ errors: [{ code: "DEVICE_NOT_FOUND" }] }, { status: 400 })
         const { idempotency_key: key, checkout } = (await request.json()) as { idempotency_key: string; checkout: object }
@@ -497,13 +501,47 @@ describe("the Square Terminal", () => {
     )
   })
 
+  it("reports the Terminal ready, with its battery, once it answers a ping", async () => {
+    let pings = 0
+    let answered = false
+    network.use(
+      http.post("https://connect.squareup.com/v2/terminals/actions", () => HttpResponse.json({ action: { id: `ping-${++pings}`, status: "PENDING" } })),
+      http.get("https://connect.squareup.com/v2/terminals/actions/:id", () => HttpResponse.json({ action: answered ? { status: "COMPLETED", device_metadata: { battery_percentage: "44", charging_state: "CHARGING" } } : { status: "PENDING" } })),
+    )
+    expect(await (await post("door/terminal", {})).json()).toEqual({ success: true })
+    expect(await terminalHealth(env)).toEqual({ state: "checking" })
+    answered = true
+    expect(await terminalHealth(env)).toEqual({ state: "ready", battery: 44, charging: true })
+    // No second ping goes out within the minute.
+    expect(pings).toBe(1)
+  })
+
+  it("abandons a ping Square can't look up, and says when Square can't be asked", async () => {
+    network.use(http.get("https://connect.squareup.com/v2/terminals/actions/:id", () => HttpResponse.json({ errors: [] }, { status: 404 })))
+    await env.EVENTS_DB.prepare("UPDATE square_connection SET pingId = 'lost', pingSentAt = ?").bind(new Date(Date.now() - 90_000).toISOString()).run()
+    expect(await terminalHealth(env)).toEqual({ state: "checking" })
+    expect(await env.EVENTS_DB.prepare("SELECT pingId FROM square_connection").first("pingId")).toBe("ping-0")
+    network.use(http.post("https://connect.squareup.com/v2/terminals/actions", () => HttpResponse.json({ errors: [] }, { status: 500 })))
+    await env.EVENTS_DB.prepare("UPDATE square_connection SET pingId = NULL, pingSentAt = NULL").run()
+    expect(await terminalHealth(env)).toEqual({ state: "unknown" })
+  })
+
+  it("sends a charge straight to the iPhone when the Terminal hasn't answered its ping", async () => {
+    network.use(http.get("https://connect.squareup.com/v2/terminals/actions/:id", () => HttpResponse.json({ action: { status: "PENDING" } })))
+    await env.EVENTS_DB.prepare("UPDATE square_connection SET pingId = 'ping-1', pingSentAt = ?").bind(new Date(Date.now() - 20_000).toISOString()).run()
+    expect(await terminalHealth(env)).toEqual({ state: "not responding" })
+    const { reader, unreachable } = (await (await post("door/charges", general)).json()) as { reader: string; unreachable?: boolean }
+    expect({ reader, unreachable }).toEqual({ reader: "phone", unreachable: true })
+    expect(sent).toEqual([])
+  })
+
   it("asks the Terminal for a card right away and checks them in once they pay", async () => {
     const { id, reader } = await charge()
     expect(reader).toBe("terminal")
     const money = { amount: 1500, currency: "USD" }
     expect(sent).toEqual([
       { location_id: "door", line_items: [{ name: "Ada Lovelace · Sweater Weather Swing", quantity: "1", base_price_money: money }] },
-      expect.objectContaining({ amount_money: money, device_options: expect.objectContaining({ show_itemized_cart: false }) }),
+      expect.objectContaining({ amount_money: money, device_options: expect.objectContaining({ show_itemized_cart: false, collect_signature: false, tip_settings: { allow_tipping: false } }) }),
     ])
     expect(await ask(id)).toEqual({ status: "pending", reader: "terminal", ahead: 0, onReader: true })
     Object.assign(await checkoutOf(id), { status: "COMPLETED", payment_ids: ["square-1"] })
