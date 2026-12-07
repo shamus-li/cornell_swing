@@ -84,7 +84,7 @@ const WAIVER_BLOCKS: WaiverBlock[] = [
 
 const checkedIn = new Set<string>()
 const priced = new URLSearchParams(window.location.search).has("priced")
-const justPaid = new URLSearchParams(window.location.search).has("paid") ? ["Ada Lovelace"] : []
+const justPaid = new URLSearchParams(window.location.search).has("paid") ? ["Ada"] : []
 const terminal = new URLSearchParams(window.location.search).has("terminal")
 const declined = new URLSearchParams(window.location.search).has("declined")
 // How many times the laptop has asked about each Terminal charge, and the ones it asked to cancel.

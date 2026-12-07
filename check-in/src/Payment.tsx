@@ -148,10 +148,9 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
     return (
       <main className={main}>
         <div>
-          <p className="text-base text-muted-foreground">{price}</p>
           <h1 className={heading} role="status">
             {card.canceling ? "Canceling…"
-              : card.onReader ? "Hold Near Reader"
+              : card.onReader ? "Waiting for payment"
               : card.ahead ? "Waiting for Reader"
               : "Connecting to Reader…"}
           </h1>
@@ -168,7 +167,7 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
       <main className={main}>
         <div>
           <h1 className={heading}>Almost there, {attendee.name.split(/\s+/)[0]}!</h1>
-          <p className="mt-2 text-lg text-muted-foreground">Find your name on the phone to pay {price}.</p>
+          <p className="mt-2 text-lg text-muted-foreground">Please complete payment on the phone.</p>
         </div>
         <div className="flex flex-col gap-3">
           <Button variant="outline" className={largeButtonClass} onClick={() => void backFromCard()}>Pay another way</Button>
