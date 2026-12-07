@@ -188,8 +188,9 @@ export async function placeInLine(env: Env, charge: DoorCharge): Promise<{ ahead
   return { ahead: ahead ?? 0, onReader: !!charge.checkoutId }
 }
 
-// A $1 charge an officer sends from Settings to check the Terminal, then cancels on it so no money moves.
-export type TestCharge = { status: Checkout['status'] }
+// An amount an officer charges on the Terminal from Settings, for a sale the site doesn't know about.
+// Canceling one on the Terminal is also how to check that it works without moving money.
+export type ManualCharge = { status: Checkout['status'] }
 
 async function onTerminal<T>(send: () => Promise<T>): Promise<T> {
   try {
@@ -197,20 +198,21 @@ async function onTerminal<T>(send: () => Promise<T>): Promise<T> {
   } catch (error) {
     if (!(error instanceof SquareRefused)) throw error
     if (error.status === 401 || error.status === 403) throw new TerminalError(409, 'Disconnect and connect Square again to allow the Terminal.')
-    logError('Square refused a test charge', error)
-    throw new TerminalError(502, 'Square refused the test charge. Check that the Terminal is paired and signed in.')
+    logError('Square refused a manual charge', error)
+    throw new TerminalError(502, 'Square refused the charge. Check that the Terminal is paired and signed in.')
   }
 }
 
-export async function sendTestCharge(env: Env): Promise<{ id: string }> {
+export async function sendCharge(env: Env, cents: number, item: string): Promise<{ id: string }> {
   const row = await connection(env)
   if (!row?.deviceId) throw new TerminalError(409, 'Pair the Terminal first.')
+  if (await env.EVENTS_DB.prepare('SELECT 1 FROM door_charges WHERE checkoutKey IS NOT NULL').first()) throw new TerminalError(409, 'The Terminal is taking a door payment. Try again when it’s done.')
   const key = crypto.randomUUID()
-  const money = { amount: 100, currency: 'USD' }
+  const money = { amount: cents, currency: 'USD' }
   return onTerminal(async () => {
     const { order } = await square<{ order: { id: string } }>(env, row.accessToken, '/v2/orders', {
       idempotency_key: `order-${key}`,
-      order: { location_id: row.locationId, line_items: [{ name: 'Test charge', quantity: '1', base_price_money: money }] },
+      order: { location_id: row.locationId, line_items: [{ name: item, quantity: '1', base_price_money: money }] },
     })
     const { checkout } = await square<{ checkout: Checkout }>(env, row.accessToken, '/v2/terminals/checkouts', {
       idempotency_key: key,
@@ -220,7 +222,7 @@ export async function sendTestCharge(env: Env): Promise<{ id: string }> {
   })
 }
 
-export async function testCharge(env: Env, id: string, cancel = false): Promise<TestCharge> {
+export async function manualCharge(env: Env, id: string, cancel = false): Promise<ManualCharge> {
   const row = await connection(env)
   if (!row) throw new TerminalError(409, 'Connect Square first.')
   const path = `/v2/terminals/checkouts/${encodeURIComponent(id)}`

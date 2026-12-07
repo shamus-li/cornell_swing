@@ -13,7 +13,7 @@ import { isValidEmail } from '../lib/email'
 import { buildCampusGroups, campusGroupsKey, summarizeCampusGroups, type CampusGroupsData } from './campusgroups'
 import { academicYearStart, formatEventDate, formatEventLocation, formatEventTime, formatLessonSchedule, hasEventDetails, isUpcoming, todayInNewYork, validateEvent, validateRSVP, type EventRecord, type ManagedEvent, type RSVP } from './model'
 import { connectSquare, disconnectSquare, fileNow, squareConnectUrl } from './square'
-import { chooseReader, sendTestCharge, squareFeed, startPairing, TerminalError, testCharge, unpair } from './terminal'
+import { chooseReader, manualCharge, sendCharge, squareFeed, startPairing, TerminalError, unpair } from './terminal'
 import { eventActivity, financeOverview, linkSheetRow, saveCampusGroupsTransactions } from './finance-data'
 import { listGroupNames, listOutsideEvents, saveOutsideEvent, validateEventRequest, validateOutsideEvent } from './outside'
 import { listFeeds, readFeeds, validateFeed } from './feeds'
@@ -288,12 +288,18 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (method !== 'DELETE') throw new HttpError(405, 'Method not allowed.')
     return json(await unpair(env))
   }
-  if (path === '/manage/api/square/terminal/test' && method === 'POST') return json(await sendTestCharge(env), 201)
-  const test = path.match(/^\/manage\/api\/square\/terminal\/test\/([^/]+)$/)
-  if (test) {
-    if (method === 'GET') return json(await testCharge(env, test[1]))
+  if (path === '/manage/api/square/terminal/charge' && method === 'POST') {
+    const body = await readBody(request) as { amount?: unknown; item?: unknown }
+    const cents = Math.round(Number(body?.amount) * 100)
+    if (!Number.isFinite(cents) || cents < 1) throw new HttpError(400, 'Enter an amount.')
+    const item = typeof body.item === 'string' && body.item.trim() ? body.item.trim() : 'Custom Amount'
+    return json(await sendCharge(env, cents, item), 201)
+  }
+  const charge = path.match(/^\/manage\/api\/square\/terminal\/charge\/([^/]+)$/)
+  if (charge) {
+    if (method === 'GET') return json(await manualCharge(env, charge[1]))
     if (method !== 'DELETE') throw new HttpError(405, 'Method not allowed.')
-    return json(await testCharge(env, test[1], true))
+    return json(await manualCharge(env, charge[1], true))
   }
   if (path === '/manage/api/square/reader') {
     if (method !== 'PUT') throw new HttpError(405, 'Method not allowed.')

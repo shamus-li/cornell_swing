@@ -1,24 +1,30 @@
 import { useEffect, useState } from "react"
 import { Button } from "../components/ui/button"
+import { Input } from "../components/ui/input"
 import { ToggleChoice, ToggleGroupItem } from "../components/ui/toggle-group"
 import type { CardReader, SquareFeed } from "../events/finance"
-import type { TestCharge } from "../events/terminal"
+import type { ManualCharge } from "../events/terminal"
 import { api, errorMessage } from "./api"
 import { ConfirmButton } from "./ConfirmButton"
+import { PriceInput } from "./PriceInput"
 
 const PAIRING_POLL_MS = 3000
-const TEST_POLL_MS = 2000
-// How long the Terminal gets to show a test charge before the officer is told to check it.
+const CHARGE_POLL_MS = 2000
+// How long the Terminal gets to show a charge before the officer is told to check it.
 const PICKUP_MS = 15_000
 const ENDED = ["CANCELED", "COMPLETED"]
 
-// What a test charge on the Terminal is doing.
-function testNote(status: TestCharge["status"], waited: number): string {
-  if (status === "COMPLETED") return "The test charge was paid. Refund it in Square."
-  if (status === "CANCELED") return "The Terminal canceled the test charge. No money moved."
+const dollars = (amount: string) => Number(amount).toFixed(2).replace(/\.00$/, "")
+
+type Charge = { id: string; amount: string; sentAt: number; status: ManualCharge["status"] }
+
+// What a charge on the Terminal is doing.
+function chargeNote({ amount, sentAt, status }: Charge): string {
+  if (status === "COMPLETED") return `Paid $${amount}.`
+  if (status === "CANCELED") return `The $${amount} charge was canceled. No money moved.`
   if (status === "CANCEL_REQUESTED") return "Canceling…"
-  if (status === "IN_PROGRESS") return "The Terminal is showing a $1 test charge. Press Cancel on the Terminal."
-  return waited > PICKUP_MS ? "The Terminal hasn’t shown the test charge. Check that it’s on and online." : "Sending a $1 test charge to the Terminal…"
+  if (status === "IN_PROGRESS") return `Waiting for payment of $${amount} on the Terminal.`
+  return Date.now() - sentAt > PICKUP_MS ? "The Terminal hasn’t shown the charge. Check that it’s on and online." : `Sending $${amount} to the Terminal…`
 }
 const time = (iso: string) => new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
 
@@ -28,7 +34,9 @@ export function SquareConnection() {
   const [busy, setBusy] = useState(false)
   const [open, setOpen] = useState(false)
   const [error, setError] = useState("")
-  const [test, setTest] = useState<{ id: string; sentAt: number; status: TestCharge["status"] } | null>(null)
+  const [amount, setAmount] = useState("")
+  const [item, setItem] = useState("")
+  const [charge, setCharge] = useState<Charge | null>(null)
   const pairing = typeof data?.terminal === "object" && data.terminal !== null
 
   useEffect(() => {
@@ -46,26 +54,34 @@ export function SquareConnection() {
     return () => window.clearInterval(interval)
   }, [pairing])
 
-  // Follows the test charge until the Terminal cancels it or someone pays it.
+  // Follows the charge until the Terminal cancels it or someone pays it.
   useEffect(() => {
-    if (!test || ENDED.includes(test.status)) return
-    const interval = window.setInterval(() => void api<TestCharge>(`/square/terminal/test/${test.id}`).then(({ status }) => setTest({ ...test, status })).catch((err: unknown) => setError(errorMessage(err))), TEST_POLL_MS)
+    if (!charge || ENDED.includes(charge.status)) return
+    const interval = window.setInterval(() => void api<ManualCharge>(`/square/terminal/charge/${charge.id}`).then(({ status }) => {
+      setCharge({ ...charge, status })
+      if (status === "COMPLETED") { setAmount(""); setItem("") }
+    }).catch((err: unknown) => setError(errorMessage(err))), CHARGE_POLL_MS)
     return () => window.clearInterval(interval)
-  }, [test])
+  }, [charge])
 
-  async function sendTest() {
-    setBusy(true); setError(""); setTest(null)
-    try { setTest({ id: (await api<{ id: string }>("/square/terminal/test", { method: "POST" })).id, sentAt: Date.now(), status: "PENDING" }) }
+  async function sendCharge(event: React.FormEvent) {
+    event.preventDefault()
+    setBusy(true); setError(""); setCharge(null)
+    try {
+      const { id } = await api<{ id: string }>("/square/terminal/charge", { method: "POST", body: JSON.stringify({ amount, item }) })
+      setCharge({ id, amount: dollars(amount), sentAt: Date.now(), status: "PENDING" })
+    }
     catch (err) { setError(errorMessage(err)) }
     finally { setBusy(false) }
   }
 
-  async function cancelTest() {
-    if (!test) return
+  async function cancelCharge() {
+    if (!charge) return
     setError("")
-    try { setTest({ ...test, ...await api<TestCharge>(`/square/terminal/test/${test.id}`, { method: "DELETE" }) }) }
+    try { setCharge({ ...charge, ...await api<ManualCharge>(`/square/terminal/charge/${charge.id}`, { method: "DELETE" }) }) }
     catch (err) { setError(errorMessage(err)) }
   }
+  const charging = !!charge && !ENDED.includes(charge.status)
 
   async function change(path: string, init: RequestInit) {
     setBusy(true); setError("")
@@ -115,19 +131,24 @@ export function SquareConnection() {
                     </ToggleChoice></div>
                   </div>
                   {data.reader === "terminal" && <p className="event-note">If the Terminal can’t be reached, card payments go to the iPhone.</p>}
-                  {test && <p className={test.status === "COMPLETED" ? "event-error" : "event-note"} role="status">{testNote(test.status, Date.now() - test.sentAt)}</p>}
+                  <form id="terminal-charge" className="contents" onSubmit={event => void sendCharge(event)}>
+                    <div className="editor-row"><span>Amount</span><PriceInput label="Amount" placeholder="0" disabled={busy || charging} value={amount} onChange={setAmount} /></div>
+                    <label className="editor-row"><span>Item</span><Input maxLength={100} placeholder="Optional" disabled={busy || charging} value={item} onChange={e => setItem(e.target.value)} /></label>
+                  </form>
                 </>}
               </div>
               <div className="normal-event-actions">
                 {terminal === null && <Button disabled={busy} onClick={() => void change("/square/terminal", { method: "POST" })}>{busy ? "Getting a code…" : "Pair Terminal"}</Button>}
-                {terminal === "paired" && (test && !ENDED.includes(test.status)
-                  ? <Button variant="outline" disabled={test.status === "CANCEL_REQUESTED"} onClick={() => void cancelTest()}>Cancel test charge</Button>
-                  : <Button variant="outline" disabled={busy} onClick={() => void sendTest()}>Send test charge</Button>)}
+                {terminal === "paired" && (charging
+                  ? <Button variant="outline" disabled={charge.status === "CANCEL_REQUESTED"} onClick={() => void cancelCharge()}>Cancel charge</Button>
+                  : <Button type="submit" form="terminal-charge" disabled={busy || !Number(amount)}>{busy ? "Sending…" : Number(amount) ? `Charge $${dollars(amount)}` : "Charge"}</Button>)}
                 {terminal && terminal !== "paired"
                   ? <Button variant="outline" disabled={busy} onClick={() => void change("/square/terminal", { method: "DELETE" })}>Cancel pairing</Button>
                   : <Button variant="ghost" onClick={() => setOpen(false)}>Done</Button>}
                 {terminal === "paired" && <span className="ml-auto"><ConfirmButton confirmLabel="Confirm unpair" busyLabel="Unpairing…" onConfirm={() => change("/square/terminal", { method: "DELETE" })}>Unpair Terminal</ConfirmButton></span>}
               </div>
+              {/* Below the buttons, so they stay put when it appears. */}
+              {charge && <p className="event-note mt-3" role="status">{chargeNote(charge)}</p>}
             </div>}
       </div>
     </>}

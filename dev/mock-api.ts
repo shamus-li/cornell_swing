@@ -99,9 +99,9 @@ async function respond(req: IncomingMessage, path: string): Promise<object | nul
     squareFeed = method === "DELETE" ? { ...squareFeed, reader: "phone", terminal: null } : (pairingChecks = 0, { ...squareFeed, terminal: { code: "XKJW4T", pairBy: new Date(Date.now() + 5 * 60_000).toISOString() } })
     return squareFeed
   }
-  // A test charge the Terminal shows after two checks, until it's canceled.
-  if (route === "/square/terminal/test") { testChecks = 0; return { id: "test-1" } }
-  if (route === "/square/terminal/test/test-1") {
+  // A charge the Terminal shows after two checks, until it's canceled.
+  if (route === "/square/terminal/charge") { testChecks = 0; return { id: "charge-1" } }
+  if (route === "/square/terminal/charge/charge-1") {
     if (method === "DELETE") testChecks = -1
     return { status: testChecks < 0 ? "CANCELED" : ++testChecks > 2 ? "IN_PROGRESS" : "PENDING" }
   }

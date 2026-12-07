@@ -122,6 +122,28 @@ describe('Square feed', () => {
     expect(await env.EVENTS_DB.prepare('SELECT deviceId, locationId FROM square_connection').first()).toEqual({ deviceId: 'terminal-1', locationId: 'door' })
     expect(await (await manage('/square/terminal', 'DELETE')).json()).toEqual({ square: 'Swing Syndicate', reader: 'phone', terminal: null })
   })
+  it('charges an amount an officer types on the paired Terminal, and cancels it', async () => {
+    const sent: { order?: unknown; checkout?: unknown } = {}
+    network.use(
+      http.post('https://connect.squareup.com/v2/orders', async ({ request }) => { sent.order = await request.json(); return HttpResponse.json({ order: { id: 'order-1' } }) }),
+      http.post('https://connect.squareup.com/v2/terminals/checkouts', async ({ request }) => { sent.checkout = await request.json(); return HttpResponse.json({ checkout: { id: 'checkout-1', status: 'PENDING' } }) }),
+      http.post('https://connect.squareup.com/v2/terminals/checkouts/checkout-1/cancel', () => HttpResponse.json({ checkout: { id: 'checkout-1', status: 'CANCELED' } })),
+    )
+    const charge = (body: unknown) => worker.fetch(new Request(`${origin}/manage/api/square/terminal/charge`, { method: 'POST', body: JSON.stringify(body), headers: { origin, 'content-type': 'application/json', 'Cf-Access-Jwt-Assertion': managerToken } }), env)
+    expect((await charge({ amount: '12.50' })).status).toBe(409)
+    await env.EVENTS_DB.exec("UPDATE square_connection SET deviceId = 'terminal-1', locationId = 'door'")
+    expect((await charge({ amount: '' })).status).toBe(400)
+    // Waits while the Terminal is showing a door payment.
+    await env.EVENTS_DB.prepare("INSERT INTO door_charges (id, eventId, sessionDate, email, attendee, ticketName, amount, days, checkoutKey, createdAt) VALUES ('door', 'haunt', '2026-10-17', 'ada@example.edu', '{}', 'General', 1500, 1, 'key', '')").run()
+    expect((await charge({ amount: '12.50' })).status).toBe(409)
+    await env.EVENTS_DB.exec("DELETE FROM door_charges")
+    expect(await (await charge({ amount: '12.50', item: ' T-shirt ' })).json()).toEqual({ id: 'checkout-1' })
+    expect(sent.order).toMatchObject({ order: { location_id: 'door', line_items: [{ name: 'T-shirt', base_price_money: { amount: 1250 } }] } })
+    expect(sent.checkout).toMatchObject({ checkout: { amount_money: { amount: 1250 }, order_id: 'order-1', device_options: { device_id: 'terminal-1' } } })
+    await charge({ amount: '3' })
+    expect(sent.order).toMatchObject({ order: { line_items: [{ name: 'Custom Amount', base_price_money: { amount: 300 } }] } })
+    expect(await (await manage('/square/terminal/charge/checkout-1', 'DELETE')).json()).toEqual({ status: 'CANCELED' })
+  })
   it('asks to connect Square again when the connection predates the Terminal', async () => {
     network.use(http.post('https://connect.squareup.com/v2/devices/codes', () => HttpResponse.json({ errors: [] }, { status: 403 })))
     const response = await manage('/square/terminal', 'POST')
