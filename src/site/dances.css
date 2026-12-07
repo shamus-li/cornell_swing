@@ -24,7 +24,7 @@
 .dance-row.is-ours { border-bottom-color: transparent; border-radius: var(--radius-card); background: color-mix(in srgb, var(--primary) 6%, var(--background)); }
 .dance-row:has(h3 a:hover) { background: var(--muted); }
 .dance-row.is-ours:has(h3 a:hover) { background: color-mix(in srgb, var(--primary) 11%, var(--background)); }
-.dance-row .event-content h3 { font-size: var(--large-font-size); }
+.dance-row .event-content h3 { font-size: var(--large-font-size); line-height: 1.4; }
 .dance-row h3 a { text-decoration: none; }
 .dance-row h3 a:hover { text-decoration: underline; }
 .dance-row h3 a::after { content: ""; position: absolute; inset: 0; }
@@ -38,7 +38,7 @@
 .dance-row .event-actions { margin-top: 8px; }
 
 @media (max-width: 760px) {
-  .dances { padding-top: 32px; }
+  .dances, .event-page { padding-top: 32px; }
 }
 
 /* The short label keeps the button on the area toggle's line. */

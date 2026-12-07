@@ -6,7 +6,7 @@ function QrCallout({ title, detail, src }: { title: string; detail: string; src:
         <h2 className="font-sans text-lg leading-tight font-semibold">{title}</h2>
         <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{detail}</p>
       </div>
-      <div className="shrink-0 rounded-sm bg-white p-1">
+      <div className="shrink-0 rounded-md bg-white p-1">
         <img className="size-24" src={src} width="444" height="444" alt={`QR code: ${title}`} />
       </div>
     </aside>

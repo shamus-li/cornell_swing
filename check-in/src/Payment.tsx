@@ -151,8 +151,8 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
           <h1 className={heading} role="status">
             {card.canceling ? "Canceling…"
               : card.onReader ? "Waiting for payment"
-              : card.ahead ? "Waiting for Reader"
-              : "Connecting to Reader…"}
+              : card.ahead ? "Waiting for reader"
+              : "Connecting to reader…"}
           </h1>
           {/* Keeps its line when empty so the button doesn't move. */}
           <p className="mt-2 text-lg text-muted-foreground">{!card.canceling && !card.onReader && card.ahead > 0 ? `${card.ahead === 1 ? "1 person" : `${card.ahead} people`} ahead` : "\u00a0"}</p>
@@ -198,7 +198,7 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
       <main className={main}>
         <div role="alert">
           <p className="text-base text-muted-foreground">{price}</p>
-          <h1 className={heading}>Payment Not Completed</h1>
+          <h1 className={heading}>Payment not completed</h1>
         </div>
         <div className="flex flex-col gap-3">
           <Button className={largeButtonClass} disabled={busy} onClick={() => void payOnPhone(ticket)}>Try again</Button>

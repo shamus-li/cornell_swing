@@ -474,7 +474,7 @@ export default function App() {
 
         <form className="space-y-4" autoComplete="off" noValidate onSubmit={submitCheckin}>
           {selectedMember && (
-            <div className="flex items-center justify-between gap-3 rounded-lg bg-muted px-3 py-2 text-sm">
+            <div className="flex items-center justify-between gap-3 rounded-xl bg-muted px-3 py-2 text-sm">
               <span className="min-w-0 truncate">
                 Updating {selectedMember.name || selectedMember.email}
               </span>

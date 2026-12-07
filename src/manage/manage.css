@@ -212,7 +212,7 @@ label.newsletter-field { gap: 4px; }
   .newsletter-canvas .newsletter-insert { display: none; }
 }
 /* The bar under a clicked link opens it in a new tab, edits it, or removes it. */
-.newsletter-canvas .newsletter-link { position: absolute; z-index: 2; display: flex; align-items: center; gap: 4px; max-width: min(480px, calc(100% - 16px)); padding: 4px 4px 4px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--background); font: 400 var(--small-font-size) var(--sans); }
+.newsletter-canvas .newsletter-link { position: absolute; z-index: 2; display: flex; align-items: center; gap: 4px; max-width: min(480px, calc(100% - 16px)); padding: 4px 4px 4px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--background); font: var(--body-font-weight) var(--small-font-size) var(--sans); }
 .newsletter-canvas .newsletter-link a { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; color: var(--primary); text-overflow: ellipsis; white-space: nowrap; }
 .newsletter-canvas .newsletter-link svg { flex: none; width: 14px; height: 14px; }
 .newsletter-canvas .newsletter-section[data-drop="before"] { box-shadow: 0 -2px 0 var(--primary); }
@@ -252,10 +252,11 @@ label.newsletter-field { gap: 4px; }
 /* Finances and event pages: black and white with right-aligned figures. Color only marks something to look at. */
 .finance { display: grid; grid-template-columns: minmax(0, 1fr); gap: 32px; min-width: 0; }
 .finance h2 { margin: 0; color: var(--foreground); font: 600 var(--section-title-font-size)/1.4 var(--sans); }
-.finance-total { margin: 8px 0 0; font: 600 48px/48px var(--sans); }
+.finance-total { margin: 8px 0 0; font: 600 48px/48px var(--sans); font-variant-numeric: tabular-nums; }
 .finance-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; margin-bottom: 12px; }
 .finance-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.finance-actions label:has(input:focus-visible) { outline: 2px solid var(--primary); outline-offset: 2px; }
+label[data-slot="button"]:has(input:focus-visible) { outline: 2px solid var(--primary); outline-offset: 2px; }
+label[data-slot="button"] { cursor: pointer; }
 /* The vertical margin keeps rows the same height with or without this button. */
 .finance-event-edit { margin-block: calc(var(--button-small-height) / -2 + 8px); vertical-align: middle; opacity: 0; pointer-events: none; }
 /* After a name it takes up no width, so it can't narrow the name or wrap onto a blank line. */

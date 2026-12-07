@@ -1,7 +1,7 @@
 import { useEffect, useState, type ChangeEvent } from "react"
 import Papa from "papaparse"
 import { api, errorMessage } from "./api"
-import { Input } from "../components/ui/input"
+import { Button } from "../components/ui/button"
 import type { CampusGroupsSummary } from "../events/campusgroups"
 
 const uploadedDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZone: "America/New_York" })
@@ -45,8 +45,8 @@ export function CampusGroupsUpload() {
     {!summary && !error && <p role="status" className="event-muted">Loading member list…</p>}
     {busy && <p role="status" className="event-muted">Uploading…</p>}
     {summary && <p className="event-note">{summary.uploadedAt ? `Uploaded ${uploadedDate.format(new Date(summary.uploadedAt))} · ${summary.count} people · ${summary.members} members · ${summary.generalRisk} General Risk waivers` : "No member list uploaded."}</p>}
-    <div className="sheet-connection-form">
-      <label>Member export CSV<Input type="file" accept=".csv,text/csv" disabled={busy} onChange={e => void upload(e)} /></label>
+    <div className="sheet-connection-actions">
+      <Button asChild variant="outline"><label>Upload member CSV<input className="sr-only" type="file" accept=".csv,text/csv" disabled={busy} onChange={e => void upload(e)} /></label></Button>
     </div>
   </section>
 }
