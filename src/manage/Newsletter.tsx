@@ -55,10 +55,11 @@ export function Newsletter({ events, outside }: { events: EventRecord[]; outside
   // The next lesson, which is this coming Monday's, until the organizer picks another.
   const [lessonChoice, setLessonId] = useState<string | null>(null)
   const lessonId = lessonChoice ?? lessons[0]?.id ?? none
-  // The organizer's choices; otherwise the next special event is featured and later ones, including
-  // events published while the newsletter is open, are listed under Coming up.
+  // The organizer's choices; otherwise the next special event when the newsletter opened is featured and
+  // the rest, including events published while it is open, are listed under Coming up.
   const [placement, setPlacement] = useState<Record<string, Placement>>({})
-  const placeOf = (event: EventRecord) => placement[event.id] ?? (event.id === specials[0].id ? "featured" : "listed")
+  const [firstSpecialId] = useState(() => specials[0]?.id)
+  const placeOf = (event: EventRecord) => placement[event.id] ?? (event.id === firstSpecialId ? "featured" : "listed")
   // Other groups' dances stay out until an organizer ticks them.
   const [communityIds, setCommunityIds] = useState<string[]>([])
   const [theme, setTheme] = useState(false)
