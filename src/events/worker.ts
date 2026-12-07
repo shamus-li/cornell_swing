@@ -12,7 +12,8 @@ import { alertEmailStatus, AlertEmailError, saveAlertEmail, sendAlert } from './
 import { isValidEmail } from '../lib/email'
 import { buildCampusGroups, campusGroupsKey, summarizeCampusGroups, type CampusGroupsData } from './campusgroups'
 import { academicYearStart, formatEventDate, formatEventLocation, formatEventTime, formatLessonSchedule, hasEventDetails, isUpcoming, todayInNewYork, validateEvent, validateRSVP, type EventRecord, type ManagedEvent, type RSVP } from './model'
-import { connectSquare, disconnectSquare, fileNow, squareConnectUrl, squareFeed } from './square'
+import { connectSquare, disconnectSquare, fileNow, squareConnectUrl } from './square'
+import { chooseReader, sendTestCharge, squareFeed, startPairing, TerminalError, testCharge, unpair } from './terminal'
 import { eventActivity, financeOverview, linkSheetRow, saveCampusGroupsTransactions } from './finance-data'
 import { listGroupNames, listOutsideEvents, saveOutsideEvent, validateEventRequest, validateOutsideEvent } from './outside'
 import { listFeeds, readFeeds, validateFeed } from './feeds'
@@ -281,6 +282,25 @@ async function route(request: Request, env: Env): Promise<Response> {
     await disconnectSquare(env)
     return json({ success: true })
   }
+  // Pairing the door's Square Terminal, and choosing whether card charges go to it or to the iPhone.
+  if (path === '/manage/api/square/terminal') {
+    if (method === 'POST') return json(await startPairing(env))
+    if (method !== 'DELETE') throw new HttpError(405, 'Method not allowed.')
+    return json(await unpair(env))
+  }
+  if (path === '/manage/api/square/terminal/test' && method === 'POST') return json(await sendTestCharge(env), 201)
+  const test = path.match(/^\/manage\/api\/square\/terminal\/test\/([^/]+)$/)
+  if (test) {
+    if (method === 'GET') return json(await testCharge(env, test[1]))
+    if (method !== 'DELETE') throw new HttpError(405, 'Method not allowed.')
+    return json(await testCharge(env, test[1], true))
+  }
+  if (path === '/manage/api/square/reader') {
+    if (method !== 'PUT') throw new HttpError(405, 'Method not allowed.')
+    const body = await readBody(request) as { reader?: unknown }
+    if (body?.reader !== 'terminal' && body?.reader !== 'phone') throw new HttpError(400, 'Choose the Terminal or the iPhone.')
+    return json(await chooseReader(env, body.reader))
+  }
   if (path === '/manage/api/finance' && method === 'GET') return json(await financeOverview(env, url.searchParams.has('fresh')))
   if (path === '/manage/api/finance/campusgroups' && method === 'PUT') {
     try { await saveCampusGroupsTransactions(env, await readBody(request, 2_000_000)) } catch (error) { if (error instanceof HttpError) throw error; throw new HttpError(400, (error as Error).message) }
@@ -477,7 +497,7 @@ export default {
         error = new HttpError(502, error.message)
       }
       if (error instanceof EventConflict) error = new HttpError(409, error.message)
-      if (error instanceof RedirectError || error instanceof TicketEditError) error = new HttpError(error.status, error.message)
+      if (error instanceof RedirectError || error instanceof TicketEditError || error instanceof TerminalError) error = new HttpError(error.status, error.message)
       if (error instanceof AlertEmailError) error = new HttpError(502, error.message)
       if (!(error instanceof HttpError)) logError('Events request failed', error)
       response = json({ error: error instanceof HttpError ? error.message : 'Something went wrong. Please try again.', ...(error instanceof HttpError && error.code && { code: error.code }) }, error instanceof HttpError ? error.status : 500)

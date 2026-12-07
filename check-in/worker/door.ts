@@ -2,11 +2,12 @@ import type { Attendee, DoorTicket } from "../src/lib/checkin"
 import type { EventDay } from "../../src/events/model"
 import type { CheckinEvent, EventSession } from "./events"
 import { timestampForSheet } from "./google"
+import type { CardReader } from "../../src/events/finance"
 
 // Tickets at the door. A check-in at a paid event waits here until the attendee picks a ticket and pays,
 // and a ticket covering several days checks them in on that many of the event's days without paying again.
 export type DoorStatus = "pending" | "card" | "cash" | "free" | "waived" | "canceled"
-export type DoorCharge = { id: string; eventId: string; sessionDate: string; email: string; memberId: string | null; attendee: string; ticketName: string; amount: number; days: number; status: DoorStatus; paymentId: string | null; tappedAt: string | null; createdAt: string }
+export type DoorCharge = { id: string; eventId: string; sessionDate: string; email: string; memberId: string | null; attendee: string; ticketName: string; amount: number; days: number; status: DoorStatus; paymentId: string | null; tappedAt: string | null; createdAt: string; reader: CardReader; checkoutKey: string | null; checkoutId: string | null; sentAt: string | null; cancelAsked: "laptop" | "fallback" | null }
 
 const SETTLED = "('card', 'cash', 'free', 'waived')"
 // Whether charge c is for this person, given SQL parameters holding their Member ID and email. People can share an
@@ -51,17 +52,17 @@ export async function useHeldTicket(env: Env, session: EventSession, attendee: A
   return true
 }
 
-// Queues a card charge for the iPhone. Filling in the form again with the same ticket keeps the charge, and
-// its Square link, while a different ticket replaces it, so an old link can't pay for the new ticket.
-export async function openCardCharge(env: Env, session: EventSession, attendee: Attendee, ticket: Pick<DoorTicket, "name" | "amount" | "days">): Promise<DoorCharge> {
+// Queues a card charge for the Terminal or the iPhone. Filling in the form again with the same ticket keeps the charge,
+// and its Square link, while a different ticket replaces it, so an old link can't pay for the new ticket.
+export async function openCardCharge(env: Env, session: EventSession, attendee: Attendee, ticket: Pick<DoorTicket, "name" | "amount" | "days">, reader: CardReader): Promise<DoorCharge> {
   const now = new Date().toISOString()
   const same = await env.EVENTS_DB.prepare(`UPDATE door_charges AS c SET email = ?1, attendee = ?2, sessionDate = ?3, createdAt = ?4, tappedAt = NULL WHERE eventId = ?5 AND ${forPerson("?6", "?1")} AND status = 'pending' AND ticketName = ?7 AND amount = ?8 AND days = ?9 RETURNING *`)
     .bind(attendee.email, JSON.stringify(attendee), session.sessionDate, now, session.id, attendee.memberId, ticket.name, ticket.amount, ticket.days).first<DoorCharge>()
   if (same) return same
   const [, inserted] = await env.EVENTS_DB.batch<DoorCharge>([
     env.EVENTS_DB.prepare(`UPDATE door_charges AS c SET status = 'canceled' WHERE eventId = ?1 AND ${forPerson("?2", "?3")} AND status = 'pending'`).bind(session.id, attendee.memberId, attendee.email),
-    env.EVENTS_DB.prepare("INSERT INTO door_charges (id, eventId, sessionDate, email, memberId, attendee, ticketName, amount, days, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *")
-      .bind(crypto.randomUUID(), session.id, session.sessionDate, attendee.email, attendee.memberId, JSON.stringify(attendee), ticket.name, ticket.amount, ticket.days, now),
+    env.EVENTS_DB.prepare("INSERT INTO door_charges (id, eventId, sessionDate, email, memberId, attendee, ticketName, amount, days, createdAt, reader) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *")
+      .bind(crypto.randomUUID(), session.id, session.sessionDate, attendee.email, attendee.memberId, JSON.stringify(attendee), ticket.name, ticket.amount, ticket.days, now, reader),
   ])
   return inserted.results[0]
 }
@@ -120,7 +121,7 @@ export async function settleAtDoor(env: Env, id: string, session: EventSession, 
 const QUEUE_MS = 30 * 60_000
 
 export async function queuedCharges(env: Env): Promise<DoorCharge[]> {
-  return (await env.EVENTS_DB.prepare("SELECT * FROM door_charges WHERE status = 'pending' AND createdAt > ? ORDER BY createdAt")
+  return (await env.EVENTS_DB.prepare("SELECT * FROM door_charges WHERE status = 'pending' AND reader = 'phone' AND createdAt > ? ORDER BY createdAt")
     .bind(new Date(Date.now() - QUEUE_MS).toISOString()).all<DoorCharge>()).results
 }
 

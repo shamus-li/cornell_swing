@@ -129,7 +129,7 @@ describe("door tickets", () => {
     expect((await post("checkins", teresa)).status).toBe(402)
     const { id } = (await (await post("door/charges", { ...teresa, ticketId: "general" })).json()) as { id: string }
     expect((await post("door/settle", { ...teresa, id: "teresa", ticketId: "general", method: "cash" })).status).toBe(201)
-    expect(await (await get(`door/charges/${id}`)).json()).toEqual({ status: "canceled" })
+    expect(await (await get(`door/charges/${id}`)).json()).toEqual({ status: "canceled", reader: "phone" })
     expect(await env.EVENTS_DB.prepare("SELECT memberId, status FROM door_charges WHERE status != 'canceled' ORDER BY memberId").all().then(({ results }) => results))
       .toEqual([{ memberId: "Alan_0000001", status: "cash" }, { memberId: "Teresa_00001", status: "cash" }])
   })
@@ -145,7 +145,7 @@ describe("door tickets", () => {
   it("settles a card charge when Square has the payment", async () => {
     const { id } = (await (await post("door/charges", general)).json()) as { id: string }
     expect(await queue()).toMatchObject([{ id, label: "Ada Lovelace", ticketName: "General", amount: 1500, verifying: false }])
-    expect(await (await get(`door/charges/${id}`)).json()).toEqual({ status: "pending" })
+    expect(await (await get(`door/charges/${id}`)).json()).toEqual({ status: "pending", reader: "phone" })
 
     await tap(id)
     payments.push(squarePayment(id))
@@ -367,9 +367,9 @@ describe("door cash in Square", () => {
 describe("canceling on the phone", () => {
   it("tells the laptop the person was canceled", async () => {
     const { id } = (await (await post("door/charges", general)).json()) as { id: string }
-    expect(await (await get(`door/charges/${id}`)).json()).toEqual({ status: "pending" })
+    expect(await (await get(`door/charges/${id}`)).json()).toEqual({ status: "pending", reader: "phone" })
     await handleApiRequest(new Request(`https://example.com/check-in/api/door/charges/${id}`, { method: "DELETE" }), env)
-    expect(await (await get(`door/charges/${id}`)).json()).toEqual({ status: "canceled" })
+    expect(await (await get(`door/charges/${id}`)).json()).toEqual({ status: "canceled", reader: "phone" })
     expect(await queue()).toEqual([])
   })
 })
@@ -452,5 +452,106 @@ describe("choosing the event at the kiosk", () => {
     await env.EVENTS_DB.prepare("INSERT INTO events (id, kind, title, date, tickets, updatedAt) VALUES ('later', 'special', 'Later', ?, '[]', '')").bind(nextWeek()).run()
     expect((await checkinAt("later")).status).toBe(400)
     expect((await checkinAt("missing")).status).toBe(400)
+  })
+})
+
+describe("the Square Terminal", () => {
+  type FakeCheckout = { status: string; payment_ids?: string[]; updated_at: string }
+  let checkouts: Record<string, FakeCheckout> = {}
+  let lines: { name: string; note: string }[] = []
+  let refuse = false
+  const bob = { ...general, name: "Bob Ross", email: "bob@example.com" }
+  // Laptops look at the Terminal at most every second and a half, which a test doesn't wait for.
+  const ask = async (id: string) => {
+    await env.EVENTS_DB.exec("UPDATE square_connection SET terminalCheckedAt = ''")
+    return (await get(`door/charges/${id}`)).json()
+  }
+  const charge = async (body = general) => ((await (await post("door/charges", body)).json()) as { id: string; reader: string })
+  const checkoutOf = async (id: string) => checkouts[(await env.EVENTS_DB.prepare("SELECT checkoutId FROM door_charges WHERE id = ?").bind(id).first<string>("checkoutId"))!]
+
+  beforeEach(async () => {
+    checkouts = {}
+    lines = []
+    refuse = false
+    await env.EVENTS_DB.exec("UPDATE square_connection SET deviceId = 'terminal-1', locationId = 'door', reader = 'terminal'")
+    network.use(
+      http.post("https://connect.squareup.com/v2/orders", async ({ request }) => {
+        const { idempotency_key: key, order } = (await request.json()) as { idempotency_key: string; order: { line_items: { name: string; note: string }[] } }
+        lines.push(order.line_items[0])
+        return HttpResponse.json({ order: { id: key } })
+      }),
+      http.post("https://connect.squareup.com/v2/terminals/checkouts", async ({ request }) => {
+        if (refuse) return HttpResponse.json({ errors: [{ code: "DEVICE_NOT_FOUND" }] }, { status: 400 })
+        const { idempotency_key: key } = (await request.json()) as { idempotency_key: string }
+        checkouts[key] ??= { status: "PENDING", updated_at: new Date().toISOString() }
+        return HttpResponse.json({ checkout: { id: key, ...checkouts[key] } })
+      }),
+      http.get("https://connect.squareup.com/v2/terminals/checkouts/:id", ({ params }) => HttpResponse.json({ checkout: { id: params.id, ...checkouts[params.id as string] } })),
+      http.post("https://connect.squareup.com/v2/terminals/checkouts/:id/cancel", ({ params }) => {
+        checkouts[params.id as string].status = "CANCEL_REQUESTED"
+        return HttpResponse.json({ checkout: { id: params.id, ...checkouts[params.id as string] } })
+      }),
+    )
+  })
+
+  it("shows the attendee's name on the Terminal and checks them in once they pay", async () => {
+    const { id, reader } = await charge()
+    expect(reader).toBe("terminal")
+    expect(lines).toEqual([{ name: "Ada Lovelace · General", quantity: "1", base_price_money: { amount: 1500, currency: "USD" }, note: `door:${id}` }])
+    expect(await ask(id)).toEqual({ status: "pending", reader: "terminal", ahead: 0, onReader: true })
+    Object.assign(await checkoutOf(id), { status: "COMPLETED", payment_ids: ["square-1"] })
+    expect(await ask(id)).toMatchObject({ status: "paid" })
+    expect(await isCheckedIn()).toBe(true)
+    // The payment sync finds the same sale later and leaves it as it is.
+    payments = [squarePayment(id)]
+    await syncPayments(env)
+    expect(await env.EVENTS_DB.prepare("SELECT status, paymentId FROM door_charges WHERE id = ?").bind(id).first()).toEqual({ status: "card", paymentId: "square-1" })
+  })
+
+  it("sends the next person once the Terminal is free", async () => {
+    const first = await charge()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const second = await charge(bob)
+    expect(await ask(second.id)).toEqual({ status: "pending", reader: "terminal", ahead: 1, onReader: false })
+    Object.assign(await checkoutOf(first.id), { status: "COMPLETED", payment_ids: ["square-1"] })
+    expect(await ask(second.id)).toEqual({ status: "pending", reader: "terminal", ahead: 0, onReader: true })
+    expect(lines.map((line) => line.name)).toEqual(["Ada Lovelace · General", "Bob Ross · General"])
+  })
+
+  it("moves charges to the iPhone when the Terminal doesn't show them", async () => {
+    const first = await charge()
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const second = await charge(bob)
+    await env.EVENTS_DB.prepare("UPDATE door_charges SET sentAt = ? WHERE id = ?").bind(new Date(Date.now() - 20_000).toISOString(), first.id).run()
+    expect(await ask(first.id)).toMatchObject({ reader: "terminal" })
+    expect((await checkoutOf(first.id)).status).toBe("CANCEL_REQUESTED")
+    ;(await checkoutOf(first.id)).status = "CANCELED"
+    expect(await ask(first.id)).toEqual({ status: "pending", reader: "phone" })
+    expect(await ask(second.id)).toEqual({ status: "pending", reader: "phone" })
+    expect((await queue()).map((item) => item.label)).toEqual(["Ada Lovelace", "Bob Ross"])
+  })
+
+  it("moves a charge to the iPhone when Square refuses it", async () => {
+    refuse = true
+    const { id } = await charge()
+    expect(await ask(id)).toEqual({ status: "pending", reader: "phone" })
+  })
+
+  it("waits for the Terminal to let go before the attendee pays another way", async () => {
+    const { id } = await charge()
+    await handleApiRequest(new Request(`https://example.com/check-in/api/door/charges/${id}`, { method: "DELETE" }), env)
+    expect(await ask(id)).toMatchObject({ status: "canceling" })
+    expect((await checkoutOf(id)).status).toBe("CANCEL_REQUESTED")
+    ;(await checkoutOf(id)).status = "CANCELED"
+    expect(await ask(id)).toEqual({ status: "canceled", reader: "terminal" })
+  })
+
+  it("keeps the card payment when the attendee paid before the Terminal let go", async () => {
+    const { id } = await charge()
+    await handleApiRequest(new Request(`https://example.com/check-in/api/door/charges/${id}`, { method: "DELETE" }), env)
+    expect(await ask(id)).toMatchObject({ status: "canceling" })
+    Object.assign(await checkoutOf(id), { status: "COMPLETED", payment_ids: ["square-1"] })
+    expect(await ask(id)).toMatchObject({ status: "paid" })
+    expect(await isCheckedIn()).toBe(true)
   })
 })

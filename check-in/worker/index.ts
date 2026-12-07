@@ -50,6 +50,7 @@ import { isRecord } from "./util"
 import { loadWaiverForm, readWaiver, submitWaiver, WAIVER_FORM_URL, WaiverFormChanged, waiverEventName } from "./waiver"
 import { generalRiskTag } from "../../src/events/campusgroups"
 import { sendUnsentCash, syncPayments } from "../../src/events/square"
+import { advanceTerminal, cancelOnTerminal, placeInLine, readerForCharges } from "../../src/events/terminal"
 import { campusGroupsKey, type CampusGroupsData } from "../../src/events/campusgroups"
 
 export { CheckinGuard } from "./checkin-guard"
@@ -250,8 +251,9 @@ async function handleDoor(request: Request, env: Env, path: string, timestamp = 
     if (await env.CHECKIN_GUARD.getByName(event.sessionDate).isCheckedIn(attendee, event.id)) {
       return json({ message: "Already checked in", next: await nextSteps(env, attendee) }, 409)
     }
-    const charge = await openCardCharge(env, event, attendee, ticket)
-    return json({ id: charge.id, amount: charge.amount }, 201)
+    const charge = await openCardCharge(env, event, attendee, ticket, await readerForCharges(env))
+    if (charge.reader === "terminal") await advanceTerminal(env)
+    return json({ id: charge.id, amount: charge.amount, reader: charge.reader }, 201)
   }
   if (path === "settle" && request.method === "POST") {
     const { id, method, ticketId } = (await request.clone().json().catch(() => ({}))) as { id?: unknown; method?: unknown; ticketId?: unknown }
@@ -287,16 +289,21 @@ async function handleDoor(request: Request, env: Env, path: string, timestamp = 
     const current = (await findCharge(env, charge.id))!
     return json({ status: isPaid(current) ? "paid" : "pending", name: firstName(current) })
   }
-  // The laptop asks too, because the phone's page stops while Square's app is open.
+  // The laptop asks too, because the phone's page stops while Square's app is open. Its asking also moves the
+  // Terminal's line along.
   if (request.method === "GET") {
-    if (isVerifying(charge)) await syncSquareIfStale(env)
+    if (charge.reader === "terminal" && charge.status === "pending") await advanceTerminal(env)
+    else if (isVerifying(charge)) await syncSquareIfStale(env)
     const current = (await findCharge(env, charge.id))!
-    return json(isPaid(current)
-      ? { status: "paid", next: await nextSteps(env, JSON.parse(current.attendee) as Attendee) }
-      : { status: current.status === "canceled" ? "canceled" : "pending" })
+    if (isPaid(current)) return json({ status: "paid", next: await nextSteps(env, JSON.parse(current.attendee) as Attendee) })
+    if (current.status === "canceled") return json({ status: "canceled", reader: current.reader })
+    if (current.reader === "phone") return json({ status: "pending", reader: "phone" })
+    return json({ status: current.cancelAsked === "laptop" ? "canceling" : "pending", reader: "terminal", ...await placeInLine(env, current) })
   }
+  // A charge the Terminal is showing is canceled once the Terminal lets it go, which the laptop waits for.
   if (request.method === "DELETE") {
-    await cancelCharge(env, charge.id)
+    if (charge.checkoutKey) await cancelOnTerminal(env, charge.id)
+    else await cancelCharge(env, charge.id)
     return json({ success: true })
   }
   return json({ message: "Method not allowed" }, 405)

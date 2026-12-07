@@ -5,7 +5,9 @@ import { searchMembers } from "@/lib/member-search"
 // Notion, or CampusGroups. Add &waiver=changed to see the kiosk skip the waiver when the form
 // changed, &waiver=down for the sign-on-your-phone fallback when CampusGroups is down, or
 // &waiver=refuses for that fallback after signing. Add &priced for an event with tickets to buy, or
-// &events for a day with several events to choose from.
+// &events for a day with several events to choose from. Add &terminal to pay by card on the Square Terminal, where one
+// person is ahead for a few seconds and the Terminal then shows the charge until Pay another way. Add &declined too and
+// the Terminal lets the charge go unpaid a few seconds after showing it.
 // Jeff Bishop still needs the General Risk waiver and Ada Lovelace has signed it.
 
 const MEMBERS: Member[] = [
@@ -83,6 +85,11 @@ const WAIVER_BLOCKS: WaiverBlock[] = [
 const checkedIn = new Set<string>()
 const priced = new URLSearchParams(window.location.search).has("priced")
 const justPaid = new URLSearchParams(window.location.search).has("paid") ? ["Ada Lovelace"] : []
+const terminal = new URLSearchParams(window.location.search).has("terminal")
+const declined = new URLSearchParams(window.location.search).has("declined")
+// How many times the laptop has asked about each Terminal charge, and the ones it asked to cancel.
+const terminalPolls = new Map<string, number>()
+const terminalCanceling = new Set<string>()
 const MOCK_TICKETS = [
   { id: "student", name: "Student", amount: 1000, days: 1 },
   { id: "general", name: "General", amount: 1500, days: 1 },
@@ -130,7 +137,8 @@ async function respond(url: string, init: RequestInit = {}): Promise<Response> {
     const id = `mock-${doorCharges.size + 1}`
     const ticket = MOCK_TICKETS.find((option) => option.id === body.ticketId) ?? MOCK_TICKETS[0]
     doorCharges.set(id, { id, body, ticketName: ticket.name, amount: ticket.amount, createdAt: new Date().toISOString(), verifying: false })
-    return json({ id, amount: ticket.amount }, 201)
+    if (terminal) terminalPolls.set(id, 0)
+    return json({ id, amount: ticket.amount, reader: terminal ? "terminal" : "phone" }, 201)
   }
   if (path.endsWith("api/door/settle")) {
     await wait(300)
@@ -138,6 +146,17 @@ async function respond(url: string, init: RequestInit = {}): Promise<Response> {
     return json({ message: "Checked in", next: nextSteps(body.email, body.affiliation) }, 201)
   }
   const doorCharge = path.match(/api\/door\/charges\/([^/]+)/)?.[1]
+  if (doorCharge && terminalPolls.has(doorCharge)) {
+    if (init.method === "DELETE") {
+      terminalCanceling.add(doorCharge)
+      return json({ success: true })
+    }
+    const polls = terminalPolls.get(doorCharge)! + 1
+    terminalPolls.set(doorCharge, polls)
+    if (terminalCanceling.has(doorCharge)) return json(polls % 2 ? { status: "canceling", reader: "terminal", ahead: 0, onReader: true } : { status: "canceled", reader: "terminal" })
+    if (declined && polls >= 5) return json({ status: "canceled", reader: "terminal" })
+    return json({ status: "pending", reader: "terminal", ahead: polls < 3 ? 1 : 0, onReader: polls >= 3 })
+  }
   if (doorCharge) {
     if (init.method === "DELETE") doorCharges.delete(doorCharge)
     if (path.endsWith("/tap")) doorCharges.get(doorCharge)!.verifying = true

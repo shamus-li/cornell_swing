@@ -102,13 +102,31 @@ beforeEach(async () => {
 describe('Square feed', () => {
   it('connects the Square account an officer authorizes', async () => {
     await env.EVENTS_DB.exec('DELETE FROM square_connection')
-    expect(await (await manage('/square')).json()).toEqual({ square: null })
+    expect(await (await manage('/square')).json()).toEqual({ square: null, reader: 'phone', terminal: null })
     expect((await callback('state=forged&code=abc', 'square_state=real')).status).toBe(400)
     const response = await callback('state=real&code=abc', 'square_state=real')
     expect(response.headers.get('location')).toBe('/manage?tab=settings')
     expect(await (await manage('/square')).json()).toMatchObject({ square: 'Swing Syndicate' })
     await manage('/square', 'DELETE')
     expect(await (await manage('/square')).json()).toMatchObject({ square: null })
+  })
+  it('pairs the Square Terminal with a code an officer enters on it', async () => {
+    let status = 'UNPAIRED'
+    network.use(
+      http.post('https://connect.squareup.com/v2/devices/codes', () => HttpResponse.json({ device_code: { id: 'code-1', code: 'XKJW4T', status: 'UNPAIRED', pair_by: '2026-10-18T03:05:00Z' } })),
+      http.get('https://connect.squareup.com/v2/devices/codes/code-1', () => HttpResponse.json({ device_code: { id: 'code-1', code: 'XKJW4T', status, device_id: 'terminal-1', location_id: 'door', pair_by: '2026-10-18T03:05:00Z' } })),
+    )
+    expect(await (await manage('/square/terminal', 'POST')).json()).toEqual({ square: 'Swing Syndicate', reader: 'phone', terminal: { code: 'XKJW4T', pairBy: '2026-10-18T03:05:00Z' } })
+    status = 'PAIRED'
+    expect(await (await manage('/square')).json()).toEqual({ square: 'Swing Syndicate', reader: 'terminal', terminal: 'paired' })
+    expect(await env.EVENTS_DB.prepare('SELECT deviceId, locationId FROM square_connection').first()).toEqual({ deviceId: 'terminal-1', locationId: 'door' })
+    expect(await (await manage('/square/terminal', 'DELETE')).json()).toEqual({ square: 'Swing Syndicate', reader: 'phone', terminal: null })
+  })
+  it('asks to connect Square again when the connection predates the Terminal', async () => {
+    network.use(http.post('https://connect.squareup.com/v2/devices/codes', () => HttpResponse.json({ errors: [] }, { status: 403 })))
+    const response = await manage('/square/terminal', 'POST')
+    expect(response.status).toBe(409)
+    expect(await (await manage('/square')).json()).toMatchObject({ square: 'Swing Syndicate' })
   })
   it('files door payments as Square and cash rows for the event', async () => {
     payments.push(

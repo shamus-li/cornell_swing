@@ -9,6 +9,9 @@ export const formatAmount = (cents: number) => cents ? `$${(cents / 100).toFixed
 const POLL_MS = 2000
 
 type SettleMethod = "cash" | "free" | "waived"
+// Where a card charge stands. On the Terminal, ahead counts the people paying before them, including whoever the
+// Terminal is showing.
+type Card = { reader: "phone" } | { reader: "terminal"; ahead: number; onReader: boolean; canceling: boolean }
 
 async function post(path: string, eventId: string | null, body: unknown): Promise<Response> {
   return fetch(`/check-in/api/door/${path}${eventQuery(eventId)}`, {
@@ -28,8 +31,13 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
   const [ticket, setTicket] = useState<DoorTicket | null>(tickets.length === 1 ? tickets[0] : null)
   const [method, setMethod] = useState<"card" | "cash" | null>(null)
   const [chargeId, setChargeId] = useState<string | null>(null)
+  const [card, setCard] = useState<Card | null>(null)
+  // The attendee chose to pay another way, so the Terminal letting the charge go isn't news to them.
+  const leaving = useRef(false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState("")
+  // The Terminal let the charge go without a payment: the buyer canceled or it waited too long for a card.
+  const [failed, setFailed] = useState(false)
   // Sent with cash, free and volunteer check-ins, so retrying after a lost response can't record them twice.
   const settleId = useRef(crypto.randomUUID())
 
@@ -38,10 +46,18 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
     const interval = window.setInterval(async () => {
       try {
         const response = await fetch(`/check-in/api/door/charges/${chargeId}`, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
-        const payload = (await response.json()) as { status?: string; next?: NextSteps }
+        const payload = (await response.json()) as { status?: string; next?: NextSteps; reader?: "phone" | "terminal"; ahead?: number; onReader?: boolean }
         if (payload.status === "paid") onPaid(payload.next ?? null)
-        // The volunteer canceled them on the phone.
-        if (payload.status === "canceled") onLeave()
+        else if (payload.status === "canceled") {
+          // The volunteer canceled them on the phone.
+          if (payload.reader !== "terminal" && !leaving.current) return onLeave()
+          // They chose to pay another way, or the Terminal was canceled or waited too long for a card.
+          setChargeId(null)
+          setCard(null)
+          setMethod(null)
+          if (!leaving.current) setFailed(true)
+        } else if (payload.reader === "phone") setCard({ reader: "phone" })
+        else if (payload.reader === "terminal") setCard({ reader: "terminal", ahead: payload.ahead ?? 0, onReader: !!payload.onReader, canceling: payload.status === "canceling" })
       } catch (error) {
         console.error(error)
       }
@@ -52,11 +68,15 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
   async function payOnPhone(chosen: DoorTicket) {
     setBusy(true)
     setMessage("")
+    setFailed(false)
     try {
       const response = await post("charges", eventId, { ...attendee, ticketId: chosen.id })
       if (response.status === 409) return onPaid(((await response.json()) as { next?: NextSteps }).next ?? null)
       if (!response.ok) throw new Error(`Charge failed with ${response.status}`)
-      setChargeId(((await response.json()) as { id: string }).id)
+      const charge = (await response.json()) as { id: string; reader: "phone" | "terminal" }
+      leaving.current = false
+      setCard(charge.reader === "phone" ? { reader: "phone" } : { reader: "terminal", ahead: 0, onReader: false, canceling: false })
+      setChargeId(charge.id)
       setMethod("card")
     } catch (error) {
       console.error(error)
@@ -65,11 +85,17 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
     setBusy(false)
   }
 
-  // Takes them off the iPhone's list so they can pay another way.
+  // Takes them off the iPhone's list so they can pay another way. The Terminal has to let the charge go first, so the
+  // laptop keeps asking until it has.
   async function backFromCard() {
     const id = chargeId
-    setChargeId(null)
-    setMethod(null)
+    if (card?.reader === "terminal") {
+      leaving.current = true
+      setCard({ ...card, canceling: true })
+    } else {
+      setChargeId(null)
+      setMethod(null)
+    }
     if (id) await fetch(`/check-in/api/door/charges/${id}`, { method: "DELETE" }).catch(console.error)
   }
 
@@ -118,6 +144,25 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
 
   const price = formatAmount(ticket.amount)
 
+  if (method === "card" && card?.reader === "terminal") {
+    return (
+      <main className={main}>
+        <div>
+          <p className="text-base text-muted-foreground">{price}</p>
+          <h1 className={heading} role="status">
+            {card.canceling ? "Canceling…"
+              : card.onReader ? "Hold Near Reader"
+              : card.ahead ? "Waiting for Reader"
+              : "Connecting to Reader…"}
+          </h1>
+          {/* Keeps its line when empty so the button doesn't move. */}
+          <p className="mt-2 text-lg text-muted-foreground">{!card.canceling && !card.onReader && card.ahead > 0 ? `${card.ahead === 1 ? "1 person" : `${card.ahead} people`} ahead` : "\u00a0"}</p>
+        </div>
+        <Button variant="outline" className={largeButtonClass} disabled={card.canceling} onClick={() => void backFromCard()}>Pay another way</Button>
+      </main>
+    )
+  }
+
   if (method === "card") {
     return (
       <main className={main}>
@@ -136,7 +181,10 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
   if (method === "cash") {
     return (
       <main className={main}>
-        <h1 className={heading}>Please give {price} to the volunteer at the door</h1>
+        <div>
+          <p className="text-base text-muted-foreground">{price}</p>
+          <h1 className={heading}>Pay with cash</h1>
+        </div>
         <div className="flex flex-col gap-3">
           <Button className={largeButtonClass} disabled={busy} onClick={() => void settle("cash", ticket.id)}>I've paid</Button>
           <Button variant="outline" className={largeButtonClass} disabled={busy} onClick={() => setMethod(null)}>Back</Button>
@@ -146,9 +194,25 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
     )
   }
 
+  if (failed) {
+    return (
+      <main className={main}>
+        <div role="alert">
+          <p className="text-base text-muted-foreground">{price}</p>
+          <h1 className={heading}>Payment Not Completed</h1>
+        </div>
+        <div className="flex flex-col gap-3">
+          <Button className={largeButtonClass} disabled={busy} onClick={() => void payOnPhone(ticket)}>Try again</Button>
+          <Button variant="outline" className={largeButtonClass} disabled={busy} onClick={() => setFailed(false)}>Pay another way</Button>
+        </div>
+        {alert}
+      </main>
+    )
+  }
+
   return (
     <main className={main}>
-      <div><p className="text-base text-muted-foreground">{event}{tickets.length > 1 && ` · ${ticket.name}`}</p><h1 className={heading}>Pay {price}</h1></div>
+      <div><p className="text-base text-muted-foreground">{price}</p><h1 className={heading}>Choose a payment method</h1></div>
       <div className="flex flex-col gap-3">
         <Button className={largeButtonClass} disabled={busy} onClick={() => void payOnPhone(ticket)}>Card or phone</Button>
         <Button variant="outline" className={largeButtonClass} disabled={busy} onClick={() => setMethod("cash")}>Cash</Button>

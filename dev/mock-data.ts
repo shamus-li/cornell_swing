@@ -71,7 +71,7 @@ export const redirects: Redirect[] = [
   { source: "/waiver", destination: "https://example.com/a-long-destination-that-will-not-fit-on-a-phone/waiver-form", code: 302 },
 ]
 
-export const square: SquareFeed = { square: "Swing Syndicate" }
+export const square: SquareFeed = { square: "Swing Syndicate", reader: "phone", terminal: null }
 
 const row = (id: string, date: string, description: string, account: string, amount: number, eventName: string | null = null, status: Transaction["status"] = null, fee = 0, eventId: string | null = null): Transaction => ({ id, date, description, account, amount, eventName, status, fee, eventId })
 const sweater = (id: string, date: string, description: string, account: string, amount: number, fee = 0) => row(id, date, description, account, amount, "Sweater Weather Swing", account === "GPSA" ? "after-export" : null, fee, "mock-special-1")

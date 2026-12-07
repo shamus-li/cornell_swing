@@ -1,6 +1,8 @@
 // Shared by the worker and /manage.
-// square is the connected Square account's business name.
-export type SquareFeed = { square: string | null }
+// square is the connected Square account's business name. reader is where door card charges go first, and terminal
+// is the Square Terminal: paired, a device code an officer is entering, or none.
+export type CardReader = 'terminal' | 'phone'
+export type SquareFeed = { square: string | null; reader: CardReader; terminal: 'paired' | { code: string; pairBy: string } | null }
 
 // The Balance Sheet's numbers, in dollars. check is another record of the account, and how much more it shows.
 export type FinanceAccount = { name: string; start: number; moneyIn: number; moneyOut: number; balance: number; check: { source: string; difference: number } | null }

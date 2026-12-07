@@ -16,6 +16,9 @@ let feeds = [...danceFeeds]
 let redirects = [...sampleRedirects]
 let sheetConnection: typeof sheet | null = sheet
 let financeData = finance
+let squareFeed = square
+let pairingChecks = 0
+let testChecks = 0
 const template: Record<string, string> = {}
 const rsvps: Record<string, { name: string; email: string; createdAt: string }[]> = { "mock-special-1": eventRsvps }
 // In the Worker's order: by date, undated events last.
@@ -88,7 +91,21 @@ async function respond(req: IncomingMessage, path: string): Promise<object | nul
     return { success: true }
   }
   if (route.startsWith("/locations")) return { places }
-  if (route === "/square") return square
+  if (route === "/square" && method === "DELETE") return (squareFeed = { square: null, reader: "phone", terminal: null })
+  // Pairing shows a code, and the Terminal counts as paired the third time the Settings tab asks.
+  if (route === "/square" && typeof squareFeed.terminal === "object" && squareFeed.terminal && ++pairingChecks >= 3) squareFeed = { ...squareFeed, reader: "terminal", terminal: "paired" }
+  if (route === "/square") return squareFeed
+  if (route === "/square/terminal") {
+    squareFeed = method === "DELETE" ? { ...squareFeed, reader: "phone", terminal: null } : (pairingChecks = 0, { ...squareFeed, terminal: { code: "XKJW4T", pairBy: new Date(Date.now() + 5 * 60_000).toISOString() } })
+    return squareFeed
+  }
+  // A test charge the Terminal shows after two checks, until it's canceled.
+  if (route === "/square/terminal/test") { testChecks = 0; return { id: "test-1" } }
+  if (route === "/square/terminal/test/test-1") {
+    if (method === "DELETE") testChecks = -1
+    return { status: testChecks < 0 ? "CANCELED" : ++testChecks > 2 ? "IN_PROGRESS" : "PENDING" }
+  }
+  if (route === "/square/reader") return (squareFeed = { ...squareFeed, reader: (await body(req)).reader })
   if (route === "/finance") return financeData
   if (route === "/finance/file") return financeData
   if (route === "/finance/link") {

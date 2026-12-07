@@ -58,7 +58,7 @@ html:has(.manage-page) { scroll-behavior: auto; }
 .editor-row-top { align-items: start; }
 .editor-row-top > :is(span, label) { padding-top: calc((var(--field-height) - 1lh) / 2); }
 .lesson-times { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
-.normal-event-edit .segmented { background: var(--border); }
+.normal-event-edit .segmented, .sheet-connection .segmented { background: var(--border); }
 .time-range { display: grid; grid-template-columns: minmax(0, 9rem) auto minmax(0, 9rem); justify-content: start; align-items: center; gap: 8px; color: var(--muted-foreground); }
 .normal-event-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 
