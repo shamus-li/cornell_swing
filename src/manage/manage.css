@@ -7,7 +7,7 @@
 /* Page */
 html:has(.manage-page) { scroll-behavior: auto; }
 /* 866px leaves the event editor's description box 832px for text, the width of an event description on the homepage; the list shares the width so the header stays put. */
-.manage-page { --page: min(866px, calc(100% - 32px)); --brand-font: var(--sans); --remove-size: var(--icon-button-size); }
+.manage-page { --page: min(866px, calc(100% - 32px)); --remove-size: var(--icon-button-size); }
 .manage-header { justify-content: space-between; gap: 16px; }
 .manage-main { padding: 24px 0 64px; }
 .manage-main h1 { font-size: var(--manager-title-font-size); line-height: 1.25; }

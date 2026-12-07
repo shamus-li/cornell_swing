@@ -88,7 +88,7 @@
   --menu-row-height: 2rem;
   --calendar-cell-size: 1.75rem;
   --sans: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  /* The site name on the public site is Fraunces. Only the homepage also sets its headings in it. */
+  /* The site name is Fraunces everywhere. Only the homepage also sets its headings in it. */
   --brand-font: Fraunces, Georgia, "Times New Roman", serif;
   --serif: var(--sans);
 }
