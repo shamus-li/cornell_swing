@@ -4,6 +4,7 @@ import { HttpResponse, http } from "msw"
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { handleApiRequest } from "../../worker"
+import { callApi } from "../api"
 import { storeMemberCache } from "../../worker/cache"
 import { dateKeyInTimeZone } from "../../worker/google"
 import { resetEventsDb } from "../events-db"
@@ -26,7 +27,7 @@ const NEVER_SHOWN = "da40d603-c2ea-4a65-8cfd-f42e36dab0c7"
 type Status = { status: string; reader?: string; onReader?: boolean }
 const attendee = { memberId: null, name: "Ada Lovelace", email: "ada@example.com", phone: "607-555-0100", affiliation: "Staff", ticketId: "general" }
 const post = (path: string, body: unknown) =>
-  handleApiRequest(new Request(`https://example.com/check-in/api/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }), env)
+  callApi(new Request(`https://example.com/check-in/api/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }))
 
 // Asks the way a waiting laptop does, every two seconds, until the charge leaves the Terminal.
 async function waitForTerminal(id: string): Promise<Status> {

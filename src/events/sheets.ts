@@ -1,39 +1,41 @@
-import { createCachedGoogleAccessTokenProvider, getGoogleAccessToken } from '../../check-in/worker/google'
+import { isHTTPError } from 'ky'
+import { sheets } from '../../check-in/worker/google'
+import { googleAccessToken } from '../../check-in/worker/google-token'
 import { logError } from './logging'
 import { validateRSVP, type EventRecord } from './model'
+import { HttpError } from '../lib/http'
 
 type Connection = { spreadsheetId: string; sheetId: number; tabTitle: string; error: string | null }
 type Participant = { eventId: string; title: string; name: string; email: string; row: number }
 const failure = 'Could not update Google Sheets. Check spreadsheet sharing and try again.'
-const endpoint = (id: string) => `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(id)}`
 const titleKey = (title: string) => title.trim().toLocaleLowerCase('en-US')
 const participantKey = (eventId: string, email: string) => JSON.stringify([eventId, email])
-export class SheetError extends Error {}
-// A request that conflicts with the event's current state; it says nothing about the sheet.
-export class EventConflict extends Error {}
-
-const sheetAccessToken = createCachedGoogleAccessTokenProvider(getGoogleAccessToken)
+export class SheetError extends HttpError {
+  constructor(message: string, options?: ErrorOptions) { super(502, message, undefined, options) }
+}
+// A request that conflicts with the event's current state; it says nothing about the sheet. `code` is "stale"
+// when someone else saved the event since it was opened, so the editor can offer to save over it.
+export class EventConflict extends HttpError {
+  constructor(message: string, code?: string) { super(409, message, code) }
+}
 
 async function connectionFor(env: Env): Promise<Connection | null> {
   return env.EVENTS_DB.prepare('SELECT spreadsheetId, sheetId, tabTitle, error FROM rsvp_sheet_connection WHERE id = 1').first<Connection>()
 }
-async function request(url: string, token: string, signal: AbortSignal, method = 'GET', body?: unknown): Promise<Response> {
-  const response = await fetch(url, { method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal })
-  if (!response.ok) throw new SheetError(failure, { cause: new Error(`Google Sheets ${method} failed with HTTP ${response.status}`) })
-  return response
-}
+// A request Google refuses fails with the generic message, keeping Google's error for the log.
+const sheetFor = (connection: Pick<Connection, 'spreadsheetId'>, token: string, signal: AbortSignal) =>
+  sheets(connection.spreadsheetId, token, { signal, hooks: { beforeError: [({ error }) => isHTTPError(error) ? new SheetError(failure, { cause: error }) : error] } })
 const quoted = (title: string) => `'${title.replaceAll("'", "''")}'`
 const range = (connection: Connection) => `${quoted(connection.tabTitle)}!A:D`
 const registryTitle = (connection: Connection) => `_Swing events ${connection.sheetId}`
 
 async function deleteRows(connection: Connection, token: string, signal: AbortSignal, rows: Participant[]): Promise<void> {
   if (!rows.length) return
-  await request(`${endpoint(connection.spreadsheetId)}:batchUpdate`, token, signal, 'POST', { requests: [...rows].sort((a, b) => b.row - a.row).map(row => ({ deleteDimension: { range: { sheetId: connection.sheetId, dimension: 'ROWS', startIndex: row.row - 1, endIndex: row.row } } })) })
+  await sheetFor(connection, token, signal).batchUpdate([...rows].sort((a, b) => b.row - a.row).map(row => ({ deleteDimension: { range: { sheetId: connection.sheetId, dimension: 'ROWS', startIndex: row.row - 1, endIndex: row.row } } })))
 }
 
 async function ensureRegistry(connection: Connection, token: string, signal: AbortSignal): Promise<string[][]> {
-  const response = await request(`${endpoint(connection.spreadsheetId)}?fields=sheets(properties(sheetId,title,hidden,gridProperties(columnCount,rowCount)),basicFilter,data(startColumn,columnMetadata.hiddenByUser))`, token, signal)
-  const metadata = await response.json() as { sheets: { basicFilter?: { range?: { startRowIndex?: number; startColumnIndex?: number; endColumnIndex?: number; endRowIndex?: number } }; data?: { startColumn?: number; columnMetadata?: { hiddenByUser?: boolean }[] }[]; properties: { sheetId: number; title: string; hidden?: boolean; gridProperties?: { columnCount?: number; rowCount?: number } } }[] }
+  const metadata = await sheetFor(connection, token, signal).metadata<{ sheets: { basicFilter?: { range?: { startRowIndex?: number; startColumnIndex?: number; endColumnIndex?: number; endRowIndex?: number } }; data?: { startColumn?: number; columnMetadata?: { hiddenByUser?: boolean }[] }[]; properties: { sheetId: number; title: string; hidden?: boolean; gridProperties?: { columnCount?: number; rowCount?: number } } }[] }>('sheets(properties(sheetId,title,hidden,gridProperties(columnCount,rowCount)),basicFilter,data(startColumn,columnMetadata.hiddenByUser))')
   const sourceSheet = metadata.sheets.find(sheet => sheet.properties.sheetId === connection.sheetId)
   const source = sourceSheet?.properties
   if (!source) throw new SheetError('The connected RSVP tab was deleted. Connect an existing RSVP tab.')
@@ -50,13 +52,12 @@ async function ensureRegistry(connection: Connection, token: string, signal: Abo
   if (!sourceSheet?.data?.some(grid => grid.columnMetadata?.[3 - (grid.startColumn ?? 0)]?.hiddenByUser)) requests.push({ updateDimensionProperties: { range: { sheetId: connection.sheetId, dimension: 'COLUMNS', startIndex: 3, endIndex: 4 }, properties: { hiddenByUser: true }, fields: 'hiddenByUser' } })
   if (!registry) requests.push({ addSheet: { properties: { title: registryTitle(connection), hidden: true, gridProperties: { columnCount: 3 } } } })
   else if (!registry.hidden) requests.push({ updateSheetProperties: { properties: { sheetId: registry.sheetId, hidden: true }, fields: 'hidden' } })
-  if (requests.length) await request(`${endpoint(connection.spreadsheetId)}:batchUpdate`, token, signal, 'POST', { requests })
+  if (requests.length) await sheetFor(connection, token, signal).batchUpdate(requests)
   return stored
 }
 
 async function registryRows(connection: Connection, token: string, signal: AbortSignal): Promise<string[][]> {
-  const response = await request(`${endpoint(connection.spreadsheetId)}/values/${encodeURIComponent(`${quoted(registryTitle(connection))}!A:C`)}`, token, signal)
-  return (await response.json() as { values?: string[][] }).values ?? []
+  return ((await sheetFor(connection, token, signal).values(`${quoted(registryTitle(connection))}!A:C`)).values ?? []) as string[][]
 }
 
 async function refreshRegistry(env: Env, connection: Connection, token: string, signal: AbortSignal, stored?: string[][]): Promise<void> {
@@ -66,13 +67,12 @@ async function refreshRegistry(env: Env, connection: Connection, token: string, 
   const values = [['Event ID', 'Event', 'Date'], ...events.map(event => [event.id, event.title, event.date])]
   if (JSON.stringify(values) === JSON.stringify(previous)) return
   while (values.length < previous.length) values.push(['', '', ''])
-  await request(`${endpoint(connection.spreadsheetId)}/values:batchUpdate`, token, signal, 'POST', { valueInputOption: 'RAW', data: [{ range: `${quoted(registryTitle(connection))}!A1:C${values.length}`, values }] })
+  await sheetFor(connection, token, signal).batchUpdateValues([{ range: `${quoted(registryTitle(connection))}!A1:C${values.length}`, values }])
 }
 
 async function readParticipants(env: Env, connection: Connection, token: string, signal: AbortSignal): Promise<Participant[]> {
   const storedRegistry = await ensureRegistry(connection, token, signal)
-  const response = await request(`${endpoint(connection.spreadsheetId)}/values/${encodeURIComponent(range(connection))}?valueRenderOption=UNFORMATTED_VALUE`, token, signal)
-  const { values = [] } = await response.json() as { values?: unknown[][] }
+  const { values = [] } = await sheetFor(connection, token, signal).values(range(connection), { valueRenderOption: 'UNFORMATTED_VALUE' })
   if (!Array.isArray(values) || values.length > 10000) throw new SheetError('The RSVP sheet must contain at most 10,000 rows.')
   if (JSON.stringify(values[0]?.slice(0, 3)) !== JSON.stringify(['Event', 'Name', 'Email'])) throw new SheetError('The RSVP sheet header must be Event, Name, Email.')
   if (values[0]?.[3] && values[0][3] !== 'Event ID') throw new SheetError('Column D is needed for hidden Event IDs. Move its existing data before connecting.')
@@ -110,7 +110,7 @@ async function readParticipants(env: Env, connection: Connection, token: string,
     catch { throw new SheetError(`Check the name and email in sheet row ${index + 1}.`) }
     participants.push({ ...participant, eventId, title: event.title, row: index + 1 })
   }
-  if (backfill.length) await request(`${endpoint(connection.spreadsheetId)}/values:batchUpdate`, token, signal, 'POST', { valueInputOption: 'RAW', data: backfill })
+  if (backfill.length) await sheetFor(connection, token, signal).batchUpdateValues(backfill)
   await refreshRegistry(env, connection, token, signal, storedRegistry)
   return participants
 }
@@ -125,7 +125,7 @@ async function withSheet<T>(env: Env, action: (connection: Connection, token: st
   let sheetStatus: { error: string | null } | null = null
   try {
     const signal = AbortSignal.timeout(15000)
-    const token = await sheetAccessToken(env, signal)
+    const token = await googleAccessToken(env, signal)
     const result = await action(connection, token, signal)
     sheetStatus = { error: null }
     return result
@@ -157,9 +157,8 @@ export async function linkSheet(env: Env, value: string): Promise<void> {
   const gid = Number(url.hash.match(/(?:^#|&)gid=(\d+)/)?.[1])
   if (!Number.isInteger(gid)) throw new SheetError('Open the RSVP tab and paste its link including gid.')
   const signal = AbortSignal.timeout(15000)
-  const token = await sheetAccessToken(env, signal)
-  const response = await request(`${endpoint(match[1])}?fields=sheets.properties(sheetId,title)`, token, signal)
-  const metadata = await response.json() as { sheets?: { properties: { sheetId: number; title: string } }[] }
+  const token = await googleAccessToken(env, signal)
+  const metadata = await sheetFor({ spreadsheetId: match[1] }, token, signal).metadata<{ sheets?: { properties: { sheetId: number; title: string } }[] }>('sheets.properties(sheetId,title)')
   const properties = metadata.sheets?.find(sheet => sheet.properties.sheetId === gid)?.properties
   if (!properties) throw new SheetError('The linked spreadsheet tab was not found.')
   const connection = { spreadsheetId: match[1], sheetId: gid, tabTitle: properties.title, error: null }
@@ -188,7 +187,7 @@ export async function deliverRSVPs(env: Env): Promise<void> {
       const onSheet = new Map(rows.map(row => [participantKey(row.eventId, row.email), row]))
       const pending = (await env.EVENTS_DB.prepare('SELECT rsvps.eventId, rsvps.name, rsvps.email, events.title FROM rsvps JOIN events ON events.id = rsvps.eventId WHERE sheetPending = 1').all<Omit<Participant, 'row'>>()).results
       const missing = pending.filter(row => !onSheet.has(participantKey(row.eventId, row.email)))
-      if (missing.length) await request(`${endpoint(connection.spreadsheetId)}/values/${encodeURIComponent(range(connection))}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, token, signal, 'POST', { values: missing.map(row => [row.title, row.name, row.email, row.eventId]) })
+      if (missing.length) await sheetFor(connection, token, signal).append(range(connection), missing.map(row => [row.title, row.name, row.email, row.eventId]))
       // A name organizers already corrected on the sheet wins.
       if (pending.length) await env.EVENTS_DB.batch(pending.map(row => env.EVENTS_DB.prepare('UPDATE rsvps SET sheetPending = 0, name = ? WHERE eventId = ? AND email = ?').bind(onSheet.get(participantKey(row.eventId, row.email))?.name ?? row.name, row.eventId, row.email)))
       return true
@@ -232,11 +231,11 @@ export async function changeEventWithSheet(env: Env, event: EventRecord, newTitl
   const renamed = newTitle !== null && newTitle !== event.title && newKind !== 'normal'
   const connected = await withSheet(env, async (connection, token, signal) => {
     const current = await env.EVENTS_DB.prepare('SELECT * FROM events WHERE id = ?').bind(event.id).first<EventRecord>()
-    if (!current || current.updatedAt !== event.updatedAt) throw new EventConflict('The event changed. Refresh before saving.')
+    if (!current || current.updatedAt !== event.updatedAt) throw new EventConflict('The event changed. Refresh before saving.', 'stale')
     if (newKind === 'normal' && await env.EVENTS_DB.prepare('SELECT 1 FROM rsvps WHERE eventId = ? LIMIT 1').bind(event.id).first()) throw new EventConflict('An event with RSVPs cannot become a normal event.')
     const rows = (await readParticipants(env, connection, token, signal)).filter(row => row.eventId === event.id)
     if (rows.length && newKind === 'normal') throw new EventConflict('An event with sheet RSVPs cannot become a normal event.')
-    const setTitles = (title: string, signal: AbortSignal) => request(`${endpoint(connection.spreadsheetId)}/values:batchUpdate`, token, signal, 'POST', { valueInputOption: 'RAW', data: rows.map(row => ({ range: `${quoted(connection.tabTitle)}!A${row.row}`, values: [[title]] })) })
+    const setTitles = (title: string, signal: AbortSignal) => sheetFor(connection, token, signal).batchUpdateValues(rows.map(row => ({ range: `${quoted(connection.tabTitle)}!A${row.row}`, values: [[title]] })))
     if (rows.length && renamed) await setTitles(newTitle, signal)
     try {
       await change()
@@ -258,11 +257,3 @@ export async function changeEventWithSheet(env: Env, event: EventRecord, newTitl
   if (!connected) await change()
 }
 
-export async function createEventWithSheet(env: Env, create: () => Promise<void>): Promise<void> {
-  if (!await withSheet(env, async (connection, token, signal) => {
-    const stored = await ensureRegistry(connection, token, signal)
-    await create()
-    await refreshRegistry(env, connection, token, signal, stored)
-    return true
-  })) await create()
-}

@@ -67,6 +67,21 @@ describe('other groups\' events', () => {
     expect(published.event).toMatchObject({ published: true, needsReview: false })
   })
 
+  it('drops a requested group from the suggestions once its last event is deleted', async () => {
+    const send = (body: unknown) => worker.fetch(new Request(`${origin}/api/event-requests`, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify(body) }), env)
+    expect((await send({ ...contra, groupName: 'Spam Dancers', title: 'Spam', email: 'spam@example.com' })).status).toBe(201)
+    const listed = await (await manage('/outside-events')).json() as { events: OutsideEvent[]; groups: string[] }
+    expect(listed.groups).toContain('Spam Dancers')
+    expect((await manage(`/outside-events/${listed.events.find(event => event.title === 'Spam')!.id}`, 'DELETE')).status).toBe(200)
+    expect((await (await manage('/outside-events')).json() as { groups: string[] }).groups).not.toContain('Spam Dancers')
+  })
+
+  it("keeps an officer's group when its last event is deleted", async () => {
+    const created = await (await manage('/outside-events', 'POST', { ...contra, groupName: 'Hand Typed Squares' })).json() as { event: OutsideEvent }
+    expect((await manage(`/outside-events/${created.event.id}`, 'DELETE')).status).toBe(200)
+    expect((await (await manage('/outside-events')).json() as { groups: string[] }).groups).toContain('Hand Typed Squares')
+  })
+
   it('rejects events without a known dance style', async () => {
     const response = await manage('/outside-events', 'POST', { ...contra, styles: ['Contra', 'Polka'] })
     expect(response.status).toBe(400)

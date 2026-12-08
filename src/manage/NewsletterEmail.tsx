@@ -21,6 +21,7 @@ const link: CSSProperties = { color: berry, textDecoration: "underline" }
 // Email clients drop hover styles from pasted HTML, so footer links are plain gray, as in Apple's and Stripe's footers.
 const footerLink: CSSProperties = { color: gray, textDecoration: "none" }
 const site = "https://swingsyndicate.club/"
+const eventPage = (event: EventRecord) => event.slug ? `${site}events/${event.slug}` : site
 
 // "November 2"
 export const longDate = (date: string) => formatEventDate(date, { month: "long", day: "numeric" })
@@ -111,7 +112,7 @@ export function FeaturedBlock({ event }: { event: EventRecord }) {
     <h2 style={{ margin: "0 0 8px", fontSize: 26, lineHeight: "32px", fontWeight: 700 }}>{event.title}</h2>
     <p style={meta}>{event.moreDays?.length ? formatEventDayRange(event) : <>{fullDate(event.date)} · {time(event)}</>}<br /><Place event={event} />{prices.length > 0 && <Prices prices={prices} />}</p>
     {event.description && <EmailMarkdown>{event.description}</EmailMarkdown>}
-    <EmailButton href={event.slug ? `${site}events/${event.slug}` : site}>RSVP</EmailButton>
+    <EmailButton href={eventPage(event)}>RSVP</EmailButton>
   </>
 }
 
@@ -148,7 +149,7 @@ export function EventsBlock({ events, title }: { events: EventRecord[]; title: s
     {events.map(event => {
       const prices = formatEventPrices(event)
       return <div key={event.id} style={{ margin: "0 0 20px" }}>
-        <p style={{ ...text, margin: 0 }}><strong>{event.moreDays?.length ? formatEventDayRange(event) : formatEventDate(event.date, { weekday: "short", month: "short", day: "numeric" })}:</strong> <a href={site} style={{ color: berry, textDecoration: "none", fontWeight: 700 }}>{event.title}</a></p>
+        <p style={{ ...text, margin: 0 }}><strong>{event.moreDays?.length ? formatEventDayRange(event) : formatEventDate(event.date, { weekday: "short", month: "short", day: "numeric" })}:</strong> <a href={eventPage(event)} style={{ color: berry, textDecoration: "none", fontWeight: 700 }}>{event.title}</a></p>
         <p style={{ ...meta, margin: "0 0 8px" }}>{!event.moreDays?.length && <>{time(event)} · </>}<Place event={event} />{prices.length > 0 && <Prices prices={prices} />}</p>
         {event.description && <EmailMarkdown>{event.description}</EmailMarkdown>}
       </div>

@@ -1,11 +1,6 @@
+import useEmblaCarousel from "embla-carousel-react"
 import { useCallback, useEffect, useRef, useState } from "react"
 
-import {
-  Carousel,
-  type CarouselApi,
-  CarouselContent,
-  CarouselItem,
-} from "../../components/ui/carousel"
 import { siteContent } from "../content"
 
 const AUTOPLAY_DELAY = 6000
@@ -18,7 +13,7 @@ export function HeroCarousel() {
   const [loadImages, setLoadImages] = useState(() =>
     siteContent.hero.slides.map((_, index) => index === 0),
   )
-  const [api, setApi] = useState<CarouselApi>()
+  const [viewport, api] = useEmblaCarousel({ loop: true })
   const [current, setCurrent] = useState(0)
   const [restart, setRestart] = useState(0)
   const [reduceMotion, setReduceMotion] = useState(false)
@@ -101,34 +96,45 @@ export function HeroCarousel() {
 
   return (
     <div className="hero-carousel-root">
-      <Carousel
-        setApi={setApi}
-        opts={{ loop: true }}
-        className="hero-carousel"
+      <div
+        className="hero-carousel relative"
+        role="region"
+        aria-roledescription="carousel"
         aria-label="Swing dance photos"
+        onKeyDownCapture={(event) => {
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
+          event.preventDefault()
+          if (event.key === "ArrowLeft") api?.scrollPrev()
+          else api?.scrollNext()
+        }}
       >
-        <CarouselContent>
-          {siteContent.hero.slides.map((slide, index) => (
-            <CarouselItem
-              key={slide.src}
-              aria-label={`${index + 1} of ${siteContent.hero.slides.length}`}
-            >
-              <img
-                ref={index === 0 ? firstImage : undefined}
-                src={loadImages[index] ? slide.src : undefined}
-                srcSet={loadImages[index] ? slide.srcSet : undefined}
-                sizes={imageSizes}
-                alt={slide.alt}
-                style={{ objectPosition: slide.objectPosition }}
-                width={slide.width}
-                height={slide.height}
-                loading={index === 0 ? "eager" : "lazy"}
-                fetchPriority={index === 0 ? "high" : "low"}
-                decoding={index === 0 ? "sync" : "async"}
-              />
-            </CarouselItem>
-          ))}
-        </CarouselContent>
+        <div ref={viewport} className="hero-carousel-viewport overflow-hidden">
+          <div className="flex">
+            {siteContent.hero.slides.map((slide, index) => (
+              <div
+                key={slide.src}
+                className="min-w-0 shrink-0 grow-0 basis-full"
+                role="group"
+                aria-roledescription="slide"
+                aria-label={`${index + 1} of ${siteContent.hero.slides.length}`}
+              >
+                <img
+                  ref={index === 0 ? firstImage : undefined}
+                  src={loadImages[index] ? slide.src : undefined}
+                  srcSet={loadImages[index] ? slide.srcSet : undefined}
+                  sizes={imageSizes}
+                  alt={slide.alt}
+                  style={{ objectPosition: slide.objectPosition }}
+                  width={slide.width}
+                  height={slide.height}
+                  loading={index === 0 ? "eager" : "lazy"}
+                  fetchPriority={index === 0 ? "high" : "low"}
+                  decoding={index === 0 ? "sync" : "async"}
+                />
+              </div>
+            ))}
+          </div>
+        </div>
 
         <div
           className="hero-carousel-dots"
@@ -160,7 +166,7 @@ export function HeroCarousel() {
             )
           })}
         </div>
-      </Carousel>
+      </div>
     </div>
   )
 }

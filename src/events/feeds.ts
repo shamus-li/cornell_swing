@@ -1,6 +1,9 @@
 import { Buffer } from 'node:buffer'
+import { decodeHTML } from 'entities'
+import ky, { isHTTPError } from 'ky'
 import { logError } from './logging'
 import { danceStyles, todayInNewYork } from './model'
+import { dateKeyInTimeZone, timeZoneParts } from '../lib/dates'
 
 // Reads other groups' calendar feeds into outside_events each morning, and when an organizer saves a feed.
 // Every Cornell club's events in one file of about 5 MB; each CampusGroups feed keeps one club's events from it.
@@ -34,18 +37,15 @@ export const campusGroupsClub = (feedUrl: string) => {
   return url.hostname === 'cornell.campusgroups.com' ? url.pathname.split('/')[1]?.toUpperCase() || null : null
 }
 
-const clock = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
 function inNewYork(ms: number) {
-  const part = Object.fromEntries(clock.formatToParts(ms).map(({ type, value }) => [type, value]))
-  return { date: `${part.year}-${part.month}-${part.day}`, time: `${part.hour}:${part.minute}` }
+  const { hour, minute } = timeZoneParts(ms, 'America/New_York')
+  return { date: dateKeyInTimeZone(ms, 'America/New_York'), time: [hour, minute].map(value => String(value).padStart(2, '0')).join(':') }
 }
 
 // Keeps the end time only when it falls later on the same day, as the editor requires.
 const sameDayEnd = (start: { date: string; time: string }, end: { date: string; time: string } | null) => end && start.time && end.date === start.date && end.time > start.time ? end.time : ''
 
-const decode = (text: string) => text.replace(/\\([,;\\nN])/g, (_, c: string) => c.toLowerCase() === 'n' ? ' ' : c)
-  .replace(/&(amp|quot|#(\d+));/g, (_, name: string, code?: string) => code ? String.fromCodePoint(Number(code)) : name === 'amp' ? '&' : '"')
-  .replace(/\s+/g, ' ').trim()
+const decode = (text: string) => decodeHTML(text.replace(/\\([,;\\nN])/g, (_, c: string) => c.toLowerCase() === 'n' ? ' ' : c)).replace(/\s+/g, ' ').trim()
 
 // "TreeHouse Studio, 119 S Cayuga St, Ithaca, NY, 14850, United States" is that place in Ithaca. A location with no
 // recognizable state leaves the city empty, which means the group's own city.
@@ -144,15 +144,17 @@ function campusGroupsEvents(calendar: ArrayBuffer, clubs: Set<string>): Map<stri
   return new Map([...clubs].map(club => [club, icsEvents((blocks.get(club) ?? []).join('\n'))]))
 }
 
-async function download(url: string) {
-  // Squarespace refuses requests that don't name themselves.
-  const response = await fetch(url, { headers: { 'User-Agent': 'swingsyndicate.club calendar reader (+https://swingsyndicate.club/events)' }, signal: AbortSignal.timeout(30_000) })
-  if (!response.ok) throw new FeedError(`The calendar link returned an error (${response.status}).`)
-  return response
-}
+// Squarespace refuses requests that don't name themselves. 30 s covers reading the body too.
+const download = (url: string) => ky(url, {
+  headers: { 'User-Agent': 'swingsyndicate.club calendar reader (+https://swingsyndicate.club/events)', Accept: '*/*' },
+  retry: 0,
+  timeout: false,
+  totalTimeout: 30_000,
+  hooks: { beforeError: [({ error }) => isHTTPError(error) ? new FeedError(`The calendar link returned an error (${error.response.status}).`) : error] },
+})
 
 async function feedEvents(feedUrl: string): Promise<FeedEvent[]> {
-  const text = await (await download(feedUrl)).text()
+  const text = await download(feedUrl).text()
   if (text.trimStart().startsWith('BEGIN:VCALENDAR')) return icsEvents(text)
   let data: SquarespaceEvents | undefined
   try { data = JSON.parse(text) as SquarespaceEvents } catch { /* reported below */ }
@@ -196,7 +198,7 @@ export async function readFeeds(env: Env, id?: string): Promise<void> {
   const feeds = await listFeeds(env.EVENTS_DB, id)
   const today = todayInNewYork()
   const clubs = new Set(feeds.map(feed => campusGroupsClub(feed.feedUrl)).filter(club => club !== null))
-  const campusGroups = clubs.size ? download(campusGroupsCalendar).then(async response => campusGroupsEvents(await response.arrayBuffer(), clubs)) : null
+  const campusGroups = clubs.size ? download(campusGroupsCalendar).arrayBuffer().then(calendar => campusGroupsEvents(calendar, clubs)) : null
   await Promise.all(feeds.map(async feed => {
     const checkedAt = new Date().toISOString()
     try {

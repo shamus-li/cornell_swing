@@ -1,35 +1,28 @@
-import { useEffect, useId, useState } from "react"
+import { useId, useState } from "react"
 import { Button } from "../components/ui/button"
 import { Input } from "../components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select"
 import { danceStyles } from "../events/model"
 import type { DanceFeed } from "../events/feeds"
 import { ConfirmButton } from "./ConfirmButton"
-import { api, errorMessage } from "./api"
+import { api, errorMessage, useApi } from "./api"
 
 const blank: DanceFeed = { id: "", name: "", style: "Contra", city: "Ithaca", siteUrl: "", feedUrl: "", skipTitles: "", eventPages: "", checkedAt: null, feedError: null }
-const checked = (feed: DanceFeed) => feed.checkedAt ? `Checked ${new Date(feed.checkedAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : "Not checked yet"
+const checked = (feed: DanceFeed) => feed.checkedAt ? `Checked ${new Date(feed.checkedAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZone: "America/New_York" })}` : "Not checked yet"
 
 // Other groups' calendars, read each morning into the Special events list.
 export function DanceFeeds() {
-  const [feeds, setFeeds] = useState<DanceFeed[] | null>(null)
-  const [error, setError] = useState("")
+  const { data, setData, error } = useApi<{ feeds: DanceFeed[] }>("/dance-feeds", "The calendar feeds could not be loaded.")
+  const feeds = data?.feeds ?? null
+  const setFeeds = (update: (current: DanceFeed[]) => DanceFeed[]) => setData(current => ({ feeds: update(current!.feeds) }))
   // The id of the feed being edited, "" for a new one.
   const [editing, setEditing] = useState<string | null>(null)
 
-  useEffect(() => {
-    const controller = new AbortController()
-    void api<{ feeds: DanceFeed[] }>("/dance-feeds", { signal: controller.signal }, "The calendar feeds could not be loaded.").then(data => setFeeds(data.feeds)).catch((err: unknown) => {
-      if (!controller.signal.aborted) setError(errorMessage(err))
-    })
-    return () => controller.abort()
-  }, [])
-
   function accept(saved: DanceFeed) {
-    setFeeds(current => [...current!.filter(feed => feed.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name)))
+    setFeeds(current => [...current.filter(feed => feed.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name)))
     setEditing(null)
   }
-  const form = (feed: DanceFeed) => <FeedForm key={feed.id || "new"} feed={feed} onSave={accept} onCancel={() => setEditing(null)} onRemove={() => { setFeeds(current => current!.filter(item => item.id !== feed.id)); setEditing(null) }} />
+  const form = (feed: DanceFeed) => <FeedForm key={feed.id || "new"} feed={feed} onSave={accept} onCancel={() => setEditing(null)} onRemove={() => { setFeeds(current => current.filter(item => item.id !== feed.id)); setEditing(null) }} />
 
   return <section className="sheet-connection" aria-labelledby="dance-feeds-title">
     <div className="dance-feeds-title"><h2 id="dance-feeds-title">Calendar feeds</h2><Button variant="outline" disabled={!feeds || editing !== null} onClick={() => setEditing("")}>Add feed</Button></div>

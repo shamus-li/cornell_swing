@@ -1,7 +1,9 @@
+import ky, { isHTTPError, type Options } from "ky"
+
 import { isAffiliation, type Affiliation, type Member } from "../src/lib/checkin"
+import { isRecord } from "../../src/lib/is-record"
 import { createMemberId } from "./member-id"
 import { matchMember, MemberConflict } from "./member-match"
-import { isRecord, RETRYABLE_STATUSES, wait } from "./util"
 
 const NOTION_API = "https://api.notion.com/v1"
 const NOTION_VERSION = "2026-03-11"
@@ -23,12 +25,6 @@ const unresolvedCreation = (identity: string) =>
 // A problem with a row's data or the matching Notion pages that needs an officer to fix it. It fails
 // only that row; the rest of the night's attendance still syncs.
 export class RowProblem extends Error {}
-
-class NotionRequestError extends Error {
-  constructor(readonly status: number) {
-    super(`Notion request failed with ${status}`)
-  }
-}
 
 // generalRiskWaiver is the academic year of the member's Cornell General Risk waiver, e.g. "AY 26/27".
 export type MemberRecord = Member & { pageId: string; generalRiskWaiver: string }
@@ -72,6 +68,9 @@ function plainText(value: unknown): string {
     .trim()
 }
 
+const richText = (content: string) => [{ type: "text", text: { content } }]
+const relation = (ids: string[]) => ({ relation: ids.map((id) => ({ id })) })
+
 function pageToMemberRecord(page: NotionPage): MemberRecord {
   const memberId = plainText(property(page, "Member ID")?.rich_text)
   const emailProperty = property(page, "Email")
@@ -106,44 +105,37 @@ async function waitForRequestSlot(env: Env): Promise<void> {
   requestAllowance = Math.min(REQUEST_BURST, requestAllowance + ((now - allowanceUpdatedAt) / 1000) * rate)
   allowanceUpdatedAt = now
   if (requestAllowance < 1) {
-    await wait(((1 - requestAllowance) / rate) * 1000)
+    await scheduler.wait(((1 - requestAllowance) / rate) * 1000)
     requestAllowance = 1
     allowanceUpdatedAt = Date.now()
   }
   requestAllowance -= 1
 }
 
-async function notionRequest(env: Env, path: string, init: RequestInit): Promise<unknown> {
-  // A create that fails may still have committed, so it is retried only after a rate limit,
-  // which Notion rejects without processing.
-  const isCreate = path === "/pages" && init.method === "POST"
-  for (let attempt = 0; ; attempt += 1) {
-    await waitForRequestSlot(env)
-    let response: Response
-    try {
-      response = await fetch(`${NOTION_API}${path}`, {
-        ...init,
-        headers: {
-          Authorization: `Bearer ${env.NOTION_TOKEN}`,
-          "Notion-Version": NOTION_VERSION,
-          "Content-Type": "application/json",
-          ...init.headers,
-        },
-      })
-    } catch (error) {
-      if (isCreate || attempt === 4) throw error
-      await wait(500 * 2 ** attempt)
-      continue
-    }
+const RETRYABLE_STATUSES = [429, 500, 502, 503, 504]
 
-    if (response.ok) return response.json()
-    const retryable = RETRYABLE_STATUSES.has(response.status) && (response.status === 429 || !isCreate)
-    if (!retryable || attempt === 4) throw new NotionRequestError(response.status)
-
-    // Wait as long as Notion asks before sending anything else.
-    const retryAfter = Number.parseFloat(response.headers.get("Retry-After") ?? "")
-    await wait(Number.isFinite(retryAfter) ? Math.min(retryAfter * 1000, 60_000) : 500 * 2 ** attempt)
-  }
+// Tries a request up to five times, waiting as long as Notion asks (at most a minute) or 500 ms doubling, then for a
+// request slot. A create that fails may still have committed, so it is retried only after a rate limit, which Notion
+// rejects without processing.
+async function notionRequest(env: Env, path: string, options: Options): Promise<unknown> {
+  const isCreate = path === "/pages" && options.method === "POST"
+  const slot = () => waitForRequestSlot(env)
+  return ky(path, {
+    ...options,
+    prefix: NOTION_API,
+    headers: { Authorization: `Bearer ${env.NOTION_TOKEN}`, "Notion-Version": NOTION_VERSION },
+    timeout: false,
+    hooks: { beforeRequest: [slot], beforeRetry: [slot] },
+    retry: {
+      limit: 4,
+      methods: ["get", "post", "patch"],
+      statusCodes: RETRYABLE_STATUSES,
+      afterStatusCodes: RETRYABLE_STATUSES,
+      maxRetryAfter: 60_000,
+      delay: (attempt) => 500 * 2 ** (attempt - 1),
+      shouldRetry: ({ error }) => isHTTPError(error) ? (isCreate ? error.response.status === 429 : undefined) : !isCreate,
+    },
+  }).json()
 }
 
 async function queryPages(
@@ -159,7 +151,7 @@ async function queryPages(
     `/data_sources/${encodeURIComponent(dataSourceId)}/query?${query.toString()}`,
     {
       method: "POST",
-      body: JSON.stringify({ ...body, result_type: "page" }),
+      json: { ...body, result_type: "page" },
     },
   )
   if (!isRecord(payload) || !Array.isArray(payload.results)) {
@@ -182,7 +174,7 @@ async function retrievePage(env: Env, pageId: string): Promise<NotionPage | null
     const page = await notionRequest(env, `/pages/${pageId}`, { method: "GET" })
     return isRecord(page) && !page.in_trash && !page.archived ? asPage(page) : null
   } catch (error) {
-    if (error instanceof NotionRequestError && error.status === 404) return null
+    if (isHTTPError(error) && error.response.status === 404) return null
     throw error
   }
 }
@@ -224,9 +216,10 @@ async function createPageOnce(
   await storage.put(key, Date.now())
   let created: unknown
   try {
-    created = await notionRequest(env, "/pages", { method: "POST", body: JSON.stringify(body) })
+    created = await notionRequest(env, "/pages", { method: "POST", json: body })
   } catch (error) {
-    if (error instanceof NotionRequestError && error.status >= 400 && error.status < 500 && error.status !== 408) {
+    const status = isHTTPError(error) ? error.response.status : 0
+    if (status >= 400 && status < 500 && status !== 408) {
       await storage.delete(key)
       throw error
     }
@@ -248,13 +241,14 @@ function addRosterRecord(roster: MemberRoster, record: MemberRecord): void {
   roster.records.push(record)
 }
 
+async function updatePage(env: Env, pageId: string, properties: Record<string, unknown>): Promise<void> {
+  await notionRequest(env, `/pages/${encodeURIComponent(pageId)}`, { method: "PATCH", json: { properties } })
+}
+
 // Members added by hand in Notion have no Member ID; give them one so check-ins can match them.
 async function assignMemberId(env: Env, record: MemberRecord): Promise<MemberRecord> {
   const id = createMemberId()
-  await notionRequest(env, `/pages/${encodeURIComponent(record.pageId)}`, {
-    method: "PATCH",
-    body: JSON.stringify({ properties: { "Member ID": { rich_text: [{ type: "text", text: { content: id } }] } } }),
-  })
+  await updatePage(env, record.pageId, { "Member ID": { rich_text: richText(id) } })
   return { ...record, id }
 }
 
@@ -340,6 +334,11 @@ async function retrieveRelationIds(env: Env, pageId: string, propertyId: string)
   return relationIds
 }
 
+async function relationIds(env: Env, page: NotionPage, name: string): Promise<string[]> {
+  const relation = inlineRelation(page, name)
+  return relation.hasMore ? retrieveRelationIds(env, page.id, relation.propertyId) : relation.relationIds
+}
+
 const EVENT_PROPERTIES = ["Name", "Date", "Event ID", "Attendees", "Waivers Signed"]
 
 async function eventPageById(env: Env, eventId: string): Promise<NotionPage | null> {
@@ -356,11 +355,11 @@ async function eventPageById(env: Env, eventId: string): Promise<NotionPage | nu
 }
 
 async function attendanceEvent(env: Env, page: NotionPage): Promise<AttendanceEvent> {
-  const relationIds = async (name: string) => {
-    const relation = inlineRelation(page, name)
-    return relation.hasMore ? retrieveRelationIds(env, page.id, relation.propertyId) : relation.relationIds
+  return {
+    id: page.id,
+    attendeePageIds: await relationIds(env, page, "Attendees"),
+    waiverPageIds: await relationIds(env, page, "Waivers Signed"),
   }
-  return { id: page.id, attendeePageIds: await relationIds("Attendees"), waiverPageIds: await relationIds("Waivers Signed") }
 }
 
 export async function findAttendanceEvent(env: Env, eventId: string): Promise<AttendanceEvent | null> {
@@ -385,10 +384,7 @@ async function claimDatedEvent(env: Env, event: { id: string; date: string }): P
   }
   const page = result.pages[0]
   if (!page) return null
-  await notionRequest(env, `/pages/${encodeURIComponent(page.id)}`, {
-    method: "PATCH",
-    body: JSON.stringify({ properties: { "Event ID": { rich_text: [{ type: "text", text: { content: event.id } }] } } }),
-  })
+  await updatePage(env, page.id, { "Event ID": { rich_text: richText(event.id) } })
   return page
 }
 
@@ -403,12 +399,21 @@ export async function findOrCreateAttendanceEvent(
   const created = await createPageOnce(env, storage, `event:${event.id}`, () => eventPageById(env, event.id), {
     parent: { type: "data_source_id", data_source_id: env.NOTION_EVENTS_DATA_SOURCE_ID },
     properties: {
-      Name: { title: [{ type: "text", text: { content: event.name } }] },
+      Name: { title: richText(event.name) },
       Date: { date: { start: event.date } },
-      "Event ID": { rich_text: [{ type: "text", text: { content: event.id } }] },
+      "Event ID": { rich_text: richText(event.id) },
     },
   })
   return created.recovered ? attendanceEvent(env, created.recovered) : { id: created.id, attendeePageIds: [], waiverPageIds: [] }
+}
+
+function detailProperties(details: MemberDetails): Record<string, unknown> {
+  return {
+    Name: { title: details.name ? richText(details.name) : [] },
+    Email: { email: details.email },
+    Affiliation: { select: { name: details.affiliation } },
+    Phone: { phone_number: details.phone || null },
+  }
 }
 
 async function createMember(
@@ -429,17 +434,10 @@ async function createMember(
   const created = await createPageOnce(env, storage, `member:${attendee.memberId}`, lookup, {
     parent: { type: "data_source_id", data_source_id: env.NOTION_MEMBERS_DATA_SOURCE_ID },
     properties: {
-      Name: attendee.name
-        ? { title: [{ type: "text", text: { content: attendee.name } }] }
-        : { title: [] },
-      Email: { email: attendee.email },
-      "Member ID": {
-        rich_text: [{ type: "text", text: { content: attendee.memberId } }],
-      },
-      Affiliation: { select: { name: attendee.affiliation } },
-      Phone: { phone_number: attendee.phone || null },
+      ...detailProperties(attendee),
+      "Member ID": { rich_text: richText(attendee.memberId) },
       "Member Since": { date: { start: date } },
-      "Events Attended": { relation: [{ id: eventId }] },
+      "Events Attended": relation([eventId]),
     },
   })
   if (created.recovered) return pageToMemberRecord(created.recovered)
@@ -452,26 +450,6 @@ async function createMember(
     affiliation: attendee.affiliation,
     generalRiskWaiver: "",
   }
-}
-
-async function updateMemberDetails(
-  env: Env,
-  pageId: string,
-  details: MemberDetails,
-): Promise<void> {
-  await notionRequest(env, `/pages/${encodeURIComponent(pageId)}`, {
-    method: "PATCH",
-    body: JSON.stringify({
-      properties: {
-        Name: details.name
-          ? { title: [{ type: "text", text: { content: details.name } }] }
-          : { title: [] },
-        Email: { email: details.email },
-        Affiliation: { select: { name: details.affiliation } },
-        Phone: { phone_number: details.phone || null },
-      },
-    }),
-  })
 }
 
 export async function syncMemberAttendance(
@@ -512,7 +490,7 @@ export async function syncMemberAttendance(
     member.affiliation !== details.affiliation ||
     member.phone !== details.phone
   ) {
-    await updateMemberDetails(env, member.pageId, details)
+    await updatePage(env, member.pageId, detailProperties(details))
     member.name = details.name
     member.email = details.email
     member.affiliation = details.affiliation
@@ -526,56 +504,40 @@ export async function syncMemberAttendance(
 async function addEventToMember(env: Env, memberPageId: string, eventId: string): Promise<void> {
   const page = await retrievePage(env, memberPageId)
   if (!page) throw new Error(`Notion member page ${memberPageId} is missing`)
-  const relation = inlineRelation(page, "Events Attended")
-  const eventIds = relation.hasMore ? await retrieveRelationIds(env, page.id, relation.propertyId) : relation.relationIds
+  const eventIds = await relationIds(env, page, "Events Attended")
   if (eventIds.includes(eventId)) return
   if (eventIds.length >= MAX_RELATION_ITEMS) {
     throw new RowProblem(`A member has attended ${eventIds.length} events, more than Notion can update in one request`)
   }
-  await notionRequest(env, `/pages/${encodeURIComponent(memberPageId)}`, {
-    method: "PATCH",
-    body: JSON.stringify({ properties: { "Events Attended": { relation: [...eventIds, eventId].map((id) => ({ id })) } } }),
-  })
+  await updatePage(env, memberPageId, { "Events Attended": relation([...eventIds, eventId]) })
 }
+
+const sameIds = (ids: string[], existing: string[]) =>
+  ids.length === new Set(existing).size && ids.every((id) => existing.includes(id))
 
 export async function syncEventAttendance(
   env: Env,
   event: AttendanceEvent,
   attendeePageIds: Iterable<string>,
 ): Promise<void> {
-  const relationIds = [...new Set(attendeePageIds)]
-  const existingIds = new Set(event.attendeePageIds)
-  if (relationIds.length === existingIds.size && relationIds.every((id) => existingIds.has(id))) return
-  await notionRequest(env, `/pages/${encodeURIComponent(event.id)}`, {
-    method: "PATCH",
-    body: JSON.stringify({
-      properties: {
-        Attendees: { relation: relationIds.slice(0, MAX_RELATION_ITEMS).map((id) => ({ id })) },
-      },
-    }),
-  })
-  for (const memberPageId of relationIds.slice(MAX_RELATION_ITEMS)) await addEventToMember(env, memberPageId, event.id)
-  event.attendeePageIds = relationIds
+  const ids = [...new Set(attendeePageIds)]
+  if (sameIds(ids, event.attendeePageIds)) return
+  await updatePage(env, event.id, { Attendees: relation(ids.slice(0, MAX_RELATION_ITEMS)) })
+  for (const memberPageId of ids.slice(MAX_RELATION_ITEMS)) await addEventToMember(env, memberPageId, event.id)
+  event.attendeePageIds = ids
 }
 
 // Each event lists the members who signed the non-Cornell participant waiver that night.
 export async function syncEventWaivers(env: Env, event: AttendanceEvent, memberPageIds: Iterable<string>): Promise<void> {
-  const relationIds = [...new Set(memberPageIds)]
-  const existingIds = new Set(event.waiverPageIds)
-  if (relationIds.length === existingIds.size && relationIds.every((id) => existingIds.has(id))) return
-  if (relationIds.length > MAX_RELATION_ITEMS) throw new RowProblem(`More than ${MAX_RELATION_ITEMS} waivers on one night`)
-  await notionRequest(env, `/pages/${encodeURIComponent(event.id)}`, {
-    method: "PATCH",
-    body: JSON.stringify({ properties: { "Waivers Signed": { relation: relationIds.map((id) => ({ id })) } } }),
-  })
-  event.waiverPageIds = relationIds
+  const ids = [...new Set(memberPageIds)]
+  if (sameIds(ids, event.waiverPageIds)) return
+  if (ids.length > MAX_RELATION_ITEMS) throw new RowProblem(`More than ${MAX_RELATION_ITEMS} waivers on one night`)
+  await updatePage(env, event.id, { "Waivers Signed": relation(ids) })
+  event.waiverPageIds = ids
 }
 
 export async function setGeneralRiskWaiver(env: Env, member: MemberRecord, academicYear: string): Promise<void> {
   if (member.generalRiskWaiver === academicYear) return
-  await notionRequest(env, `/pages/${encodeURIComponent(member.pageId)}`, {
-    method: "PATCH",
-    body: JSON.stringify({ properties: { "General Risk Waiver": { select: { name: academicYear } } } }),
-  })
+  await updatePage(env, member.pageId, { "General Risk Waiver": { select: { name: academicYear } } })
   member.generalRiskWaiver = academicYear
 }

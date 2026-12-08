@@ -7,8 +7,8 @@ import { Button } from "@shared/components/ui/button"
 import { FloatingField, floatingInputClass } from "@shared/components/ui/floating-field"
 import { Input } from "@shared/components/ui/input"
 import { QrCallout } from "@shared/components/ui/qr-callout"
-import { eventQuery, isConnectionError, REQUEST_TIMEOUT_MS, signatureMatchesName, type WaiverBlock } from "@/lib/checkin"
-import { largeButtonClass } from "@shared/lib/sizes"
+import { eventQuery, isConnectionError, postJson, REQUEST_TIMEOUT_MS, signatureMatchesName, type WaiverBlock } from "@/lib/checkin"
+import { titleClass } from "@/KioskPage"
 
 type WaiverText = { blocks: WaiverBlock[]; eventName: string }
 type WaiverResult = { waiver: WaiverText } | { formChanged: true } | { unavailable: true }
@@ -71,10 +71,10 @@ function SignOnPhone({
   return (
     <div className="space-y-4">
       <QrCallout title={title} detail={detail} src={src} />
-      <Button className={`w-full ${largeButtonClass}`} onClick={complete} disabled={isSubmitting}>
+      <Button size="lg" className="w-full" onClick={complete} disabled={isSubmitting}>
         {isSubmitting ? "Checking in…" : confirm}
       </Button>
-      <Button className={`w-full ${largeButtonClass}`} variant="outline" onClick={onBack} disabled={isSubmitting}>
+      <Button size="lg" className="w-full" variant="outline" onClick={onBack} disabled={isSubmitting}>
         Back
       </Button>
       <p className="text-destructive text-base" role="alert">
@@ -171,12 +171,7 @@ export function NonCornellWaiver({
     setIsSubmitting(true)
     try {
       if (!signed.current) {
-        const response = await fetch(`api/waiver${eventQuery(eventId)}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Accept: "application/json" },
-          body: JSON.stringify({ name, email, phone, signature }),
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        })
+        const response = await postJson("waiver", { name, email, phone, signature }, eventId)
         const payload = (await response.json().catch(() => ({}))) as WaiverResponse
         if (payload.unavailable) return setSignOnPhone(true)
         if (!response.ok && !payload.formChanged) throw new Error(payload.message || "Couldn't submit the waiver. Try again.")
@@ -214,7 +209,7 @@ export function NonCornellWaiver({
     <form className="space-y-4" noValidate onSubmit={sign}>
       {waiver && (
         <>
-          <h1 className="text-[length:var(--title-font-size)] leading-tight font-bold">
+          <h1 className={titleClass}>
             {waiver.blocks[0].runs.map((run) => run.text).join("")}
           </h1>
           <div className="rounded-xl bg-muted p-4">
@@ -249,7 +244,7 @@ export function NonCornellWaiver({
               aria-invalid={message.startsWith("Sign with your full name")}
             />
           </FloatingField>
-          <Button className={`w-full ${largeButtonClass}`} type="submit" disabled={isSubmitting}>
+          <Button size="lg" className="w-full" type="submit" disabled={isSubmitting}>
             {isSubmitting ? "Signing…" : "Sign and check in"}
           </Button>
         </>
@@ -259,7 +254,7 @@ export function NonCornellWaiver({
           Loading the waiver…
         </p>
       )}
-      <Button className={`w-full ${largeButtonClass}`} type="button" variant="outline" onClick={onBack} disabled={isSubmitting}>
+      <Button size="lg" className="w-full" type="button" variant="outline" onClick={onBack} disabled={isSubmitting}>
         Back
       </Button>
       <p className="text-destructive text-base" role="alert">

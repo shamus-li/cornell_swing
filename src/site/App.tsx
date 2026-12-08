@@ -1,14 +1,11 @@
 import { Button } from "@shared/components/ui/button"
-import { largeButtonClass } from "@shared/lib/sizes"
 
 import { HeroCarousel } from "./components/HeroCarousel"
-import { EventSections, NextEvent, useEvents, type EventSnapshot } from "./components/Events"
+import { EventSections, NextEvent, type EventSnapshot } from "./components/Events"
 import { siteContent } from "./content"
 import { SiteBrand } from "./components/SiteBrand"
 
-export default function App({ initialSchedule }: { initialSchedule?: EventSnapshot }) {
-  const { snapshot, error } = useEvents(initialSchedule)
-
+export default function App({ schedule }: { schedule: EventSnapshot }) {
   return (
     <div>
       <header className="site-header">
@@ -21,16 +18,15 @@ export default function App({ initialSchedule }: { initialSchedule?: EventSnapsh
           <div className="hero-intro">
             <h1 id="hero-title">{siteContent.hero.title}</h1>
             <p>{siteContent.hero.description}</p>
-            <Button asChild className={`no-underline ${largeButtonClass}`}>
+            <Button asChild size="lg" className="no-underline">
               <a href={siteContent.hero.action.href}>{siteContent.hero.action.label}</a>
             </Button>
           </div>
-          <div id="next-event"><NextEvent {...snapshot} /></div>
+          <div id="next-event"><NextEvent {...schedule} /></div>
           <HeroCarousel />
         </section>
 
-        {error && <p className="event-error" role="alert">{error}</p>}
-        <div id="event-sections"><EventSections {...snapshot} /></div>
+        <div id="event-sections"><EventSections {...schedule} /></div>
 
         <section id="faq" className="section faq" aria-labelledby="faq-title">
           <h2 id="faq-title">{siteContent.faq.title}</h2>

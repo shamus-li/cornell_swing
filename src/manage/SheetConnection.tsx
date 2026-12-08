@@ -1,6 +1,6 @@
-import { useEffect, useState, type FormEvent } from "react"
+import { useState, type FormEvent } from "react"
 import { Button } from "../components/ui/button"
-import { api, errorMessage } from "./api"
+import { api, errorMessage, useApi } from "./api"
 import { ConfirmButton } from "./ConfirmButton"
 import { Input } from "../components/ui/input"
 
@@ -10,20 +10,10 @@ type SheetStatus = {
 }
 
 export function SheetConnection({ onSync }: { onSync?: () => Promise<void> }) {
-  const [status, setStatus] = useState<SheetStatus | null>(null)
+  const path = "/rsvp-sheet"
+  const { data: status, setData: setStatus, error, setError } = useApi<SheetStatus>(path, "The sheet connection could not be loaded.")
   const [url, setUrl] = useState("")
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState("")
-  const path = "/rsvp-sheet"
-
-  useEffect(() => {
-    const controller = new AbortController()
-    setStatus(null); setError("")
-    void api<SheetStatus>(path, { signal: controller.signal }, "The sheet connection could not be loaded.").then(setStatus).catch((err: unknown) => {
-      if (!controller.signal.aborted) setError(errorMessage(err))
-    })
-    return () => controller.abort()
-  }, [path])
 
   async function update(method: "PUT" | "DELETE" | "POST") {
     setBusy(true); setError("")

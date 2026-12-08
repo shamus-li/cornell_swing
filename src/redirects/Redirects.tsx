@@ -3,6 +3,7 @@ import { Button } from "../components/ui/button"
 import { Input } from "../components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select"
 import { ConfirmButton } from "../manage/ConfirmButton"
+import { errorMessage, request } from "../manage/api"
 import { SiteBrand } from "../site/components/SiteBrand"
 import { canonicalSource, parseRedirect, parseRedirects, type Redirect } from "./redirect"
 
@@ -10,17 +11,7 @@ type Draft = { source: string; destination: string; code: string }
 // `original` is the source being edited, or null for a new redirect.
 type Editing = { original: string | null; draft: Draft }
 
-const message = (error: unknown) => error instanceof Error ? error.message : "Something went wrong. Please try again."
-
-async function request(init?: RequestInit): Promise<unknown> {
-  let response: Response
-  try { response = await fetch("/redirects/api", { ...init, headers: { "Content-Type": "application/json" } }) }
-  catch { throw new Error("Couldn't reach the server. Check your connection and try again.") }
-  if (response.redirected || response.headers.get("content-type")?.includes("text/html")) throw new Error("Your session has expired. Reload this page to sign in again.")
-  const data = await response.json().catch(() => null) as { error?: string } | null
-  if (!response.ok || !data) throw new Error(data?.error || "Changes could not be saved. Please try again.")
-  return data
-}
+const loadRedirects = async () => parseRedirects(await request("/redirects/api"))
 
 // Adds https:// when the destination was typed without a scheme, as in "example.com/form".
 const withScheme = (destination: string) => /^[a-z][a-z\d+.-]*:/i.test(destination.trim()) ? destination : `https://${destination.trim()}`
@@ -32,15 +23,15 @@ export default function Redirects() {
   const [saving, setSaving] = useState(false)
   const [editing, setEditing] = useState<Editing | null>(null)
 
-  useEffect(() => { void request().then(body => setRedirects(parseRedirects(body))).catch(err => setLoadError(message(err))) }, [])
+  useEffect(() => { void loadRedirects().then(setRedirects).catch(err => setLoadError(errorMessage(err))) }, [])
 
   // Sends one change, then reloads so edits made elsewhere also show up. A failed reload after a saved
   // change still closes the editor, so saving again can't report the new redirect as a duplicate.
   async function mutate(method: "POST" | "PUT" | "DELETE", body: unknown) {
     setSaving(true); setError("")
-    try { await request({ method, body: JSON.stringify(body) }) }
-    catch (err) { setError(message(err)); setSaving(false); return false }
-    try { setRedirects(parseRedirects(await request())) }
+    try { await request("/redirects/api", { method, body: JSON.stringify(body) }) }
+    catch (err) { setError(errorMessage(err)); setSaving(false); return false }
+    try { setRedirects(await loadRedirects()) }
     catch { setLoadError("Your change was saved, but the list couldn't be refreshed.") }
     setSaving(false)
     return true
@@ -51,7 +42,7 @@ export default function Redirects() {
     const { original, draft } = editing
     let redirect: Redirect
     try { redirect = parseRedirect({ source: canonicalSource(draft.source), destination: withScheme(draft.destination), code: Number(draft.code) }) }
-    catch (err) { setError(message(err)); return }
+    catch (err) { setError(errorMessage(err)); return }
     if (redirect.source !== original && redirects.some(rule => rule.source === redirect.source)) { setError(`A redirect for ${redirect.source} already exists`); return }
     if (await mutate(original === null ? "POST" : "PUT", original === null ? redirect : { source: original, redirect })) setEditing(null)
   }

@@ -1,5 +1,8 @@
+import ky, { isHTTPError, type Options, type RetryOptions } from "ky"
 import { importPKCS8, SignJWT } from "jose"
-import { isRecord, RETRYABLE_STATUSES, wait } from "./util"
+import { dateKeyInTimeZone, fromSheetSerial, timeZoneParts, toSheetSerial } from "../../src/lib/dates"
+
+export { dateKeyInTimeZone }
 
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 const SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
@@ -44,20 +47,16 @@ export async function getGoogleAccessToken(env: Pick<Env, "GOOGLE_PRIVATE_KEY" |
     .setExpirationTime(now + 3600)
     .sign(key)
 
-  const response = await fetch(GOOGLE_TOKEN_URL, {
+  const response = await ky.post(GOOGLE_TOKEN_URL, {
     signal,
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-      assertion,
-    }),
+    retry: 0,
+    timeout: false,
+    throwHttpErrors: false,
+    body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }),
   })
-  const payload: unknown = await response.json()
-  if (!response.ok || !isRecord(payload) || typeof payload.access_token !== "string") {
-    throw new Error(`Google authentication failed with ${response.status}`)
-  }
-  return payload.access_token
+  const { access_token } = await response.json<{ access_token?: unknown }>()
+  if (!response.ok || typeof access_token !== "string") throw new Error(`Google authentication failed with ${response.status}`)
+  return access_token
 }
 
 // Reuses a token until shortly before it expires, or until the credentials change. Refreshes are not
@@ -85,165 +84,80 @@ function sheetRange(env: Env, a1Range: string): string {
   return `${quoteSheetTitle(env.GOOGLE_SHEET_NAME)}!${a1Range}`
 }
 
-function valuesUrl(env: Env, range: string, suffix = ""): URL {
-  return new URL(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(env.GOOGLE_SPREADSHEET_ID)}/values/${encodeURIComponent(range)}${suffix}`,
-  )
-}
+type ValueRange = { values?: unknown[][] }
 
-function spreadsheetUrl(env: Env): URL {
-  return new URL(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(env.GOOGLE_SPREADSHEET_ID)}`,
-  )
-}
-
-async function sheetsRequest(url: URL, init?: RequestInit): Promise<Response> {
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const response = await fetch(url, init)
-    if (response.ok || !RETRYABLE_STATUSES.has(response.status) || attempt === 3) return response
-
-    const retryAfter = Number.parseFloat(response.headers.get("Retry-After") ?? "")
-    const delay = Number.isFinite(retryAfter)
-      ? retryAfter * 1000
-      : 300 * 2 ** attempt + Math.random() * 300
-    await wait(Math.min(delay, 10_000))
+// One spreadsheet in the Sheets API. Requests go out once, with no time limit, unless the options say otherwise. A
+// refusal names only the method and status, since some messages reach the manager.
+export function sheets(spreadsheetId: string, token: string, options: Options = {}) {
+  const id = encodeURIComponent(spreadsheetId)
+  const api = ky.create({
+    prefix: "https://sheets.googleapis.com/v4/spreadsheets",
+    headers: { Authorization: `Bearer ${token}` },
+    retry: 0,
+    timeout: false,
+    hooks: { beforeError: [({ error }) => isHTTPError(error) ? new Error(`Google Sheets ${error.request.method} failed with ${error.response.status}`, { cause: error }) : error] },
+    ...options,
+  })
+  const values = (range: string) => `${id}/values/${encodeURIComponent(range)}`
+  // RAW writes text such as "26-27" as typed, and never runs it as a formula.
+  const raw = { valueInputOption: "RAW" }
+  return {
+    metadata: <T>(fields: string) => api.get(id, { searchParams: { fields } }).json<T>(),
+    values: (range: string, searchParams?: Record<string, string>) => api.get(values(range), { searchParams }).json<ValueRange>(),
+    batchGet: (ranges: string[], searchParams: Record<string, string> = {}) =>
+      api.get(`${id}/values:batchGet`, { searchParams: [...ranges.map((range) => ["ranges", range]), ...Object.entries(searchParams)] }).json<{ valueRanges: ValueRange[] }>(),
+    update: (range: string, rows: unknown[][]) => api.put(values(range), { searchParams: raw, json: { majorDimension: "ROWS", values: rows } }),
+    append: (range: string, rows: unknown[][]) => api.post(`${values(range)}:append`, { searchParams: { ...raw, insertDataOption: "INSERT_ROWS" }, json: { majorDimension: "ROWS", values: rows } }),
+    batchUpdateValues: (data: { range: string; values: unknown[][] }[]) => api.post(`${id}/values:batchUpdate`, { json: { ...raw, data } }),
+    batchUpdate: (requests: unknown[]) => api.post(`${id}:batchUpdate`, { json: { requests } }),
   }
-  throw new Error("Google Sheets request failed")
 }
+
+const RETRYABLE_STATUSES = [429, 500, 502, 503, 504]
+// Sheets is now and then briefly unavailable or rate limited, so the check-in sheet tries a request up to four times,
+// waiting as long as Google asks or 300 ms doubling with jitter, at most 10 s. A request that got no answer isn't
+// sent again, since an append may have gone through.
+const CHECKIN_RETRY: RetryOptions = {
+  limit: 3,
+  methods: ["get", "put", "post"],
+  statusCodes: RETRYABLE_STATUSES,
+  afterStatusCodes: RETRYABLE_STATUSES,
+  maxRetryAfter: 10_000,
+  backoffLimit: 10_000,
+  delay: (attempt) => 300 * 2 ** (attempt - 1) + Math.random() * 300,
+  shouldRetry: ({ error }) => isHTTPError(error) ? undefined : false,
+}
+const checkinSheet = (env: Env, accessToken: string) => sheets(env.GOOGLE_SPREADSHEET_ID, accessToken, { retry: CHECKIN_RETRY })
+const SERIAL_VALUES = { valueRenderOption: "UNFORMATTED_VALUE", dateTimeRenderOption: "SERIAL_NUMBER" }
 
 export async function readCheckins(env: Env, accessToken: string): Promise<CheckinRow[]> {
-  const url = valuesUrl(env, sheetRange(env, "A2:G"))
-  url.searchParams.set("valueRenderOption", "UNFORMATTED_VALUE")
-  url.searchParams.set("dateTimeRenderOption", "SERIAL_NUMBER")
-
-  const response = await sheetsRequest(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  })
-  const payload: unknown = await response.json()
-  if (!response.ok || !isRecord(payload)) {
-    throw new Error(`Google Sheets read failed with ${response.status}`)
-  }
-
-  const values = Array.isArray(payload.values) ? payload.values : []
-  return values.map((row, index) => {
-    const source = Array.isArray(row) ? row : []
-    return {
-      rowNumber: index + 2,
-      timestamp: sheetValue(source[0]),
-      name: stringValue(source[1]).trim(),
-      email: stringValue(source[2]).trim().toLowerCase(),
-      phone: stringValue(source[3]).trim(),
-      affiliation: stringValue(source[4]),
-      memberId: stringValue(source[5]).trim(),
-      eventId: stringValue(source[6]).trim(),
-    }
-  })
-}
-
-function columnValues(valueRange: unknown): SheetValue[] {
-  if (!isRecord(valueRange) || !Array.isArray(valueRange.values)) return []
-  return valueRange.values.map((row) => sheetValue(Array.isArray(row) ? row[0] : null))
+  const { values = [] } = await checkinSheet(env, accessToken).values(sheetRange(env, "A2:G"), SERIAL_VALUES)
+  return values.map((source, index) => ({
+    rowNumber: index + 2,
+    timestamp: sheetValue(source[0]),
+    name: stringValue(source[1]).trim(),
+    email: stringValue(source[2]).trim().toLowerCase(),
+    phone: stringValue(source[3]).trim(),
+    affiliation: stringValue(source[4]),
+    memberId: stringValue(source[5]).trim(),
+    eventId: stringValue(source[6]).trim(),
+  }))
 }
 
 // Each row's timestamp and Member ID, which together identify a kiosk check-in.
 export async function readCheckinIds(env: Env, accessToken: string): Promise<Set<string>> {
-  const url = new URL(`${spreadsheetUrl(env)}/values:batchGet`)
-  for (const range of ["A2:A", "F2:F"]) {
-    url.searchParams.append("ranges", sheetRange(env, range))
-  }
-  url.searchParams.set("valueRenderOption", "UNFORMATTED_VALUE")
-  url.searchParams.set("dateTimeRenderOption", "SERIAL_NUMBER")
-
-  const response = await sheetsRequest(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  })
-  const payload: unknown = await response.json()
-  if (!response.ok || !isRecord(payload) || !Array.isArray(payload.valueRanges)) {
-    throw new Error(`Google Sheets key read failed with ${response.status}`)
-  }
-
-  const [timestamps, memberIds] = payload.valueRanges.map(columnValues)
+  const { valueRanges } = await checkinSheet(env, accessToken).batchGet([sheetRange(env, "A2:A"), sheetRange(env, "F2:F")], SERIAL_VALUES)
+  const [timestamps, memberIds] = valueRanges.map(({ values = [] }) => values.map((row) => sheetValue(row[0])))
   return new Set(timestamps.map((timestamp, index) => checkinId(timestamp, stringValue(memberIds?.[index]).trim())))
 }
 
 export const checkinId = (timestamp: SheetValue, memberId: string) => JSON.stringify([timestamp, memberId])
 
-async function updateValues(
-  env: Env,
-  accessToken: string,
-  a1Range: string,
-  values: SheetValue[][],
-): Promise<void> {
-  const url = valuesUrl(env, sheetRange(env, a1Range))
-  url.searchParams.set("valueInputOption", "RAW")
-  const response = await sheetsRequest(url, {
-    method: "PUT",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ majorDimension: "ROWS", values }),
-  })
-  if (!response.ok) {
-    throw new Error(`Google Sheets update failed with ${response.status}`)
-  }
-}
-
-async function appendRows(
-  env: Env,
-  accessToken: string,
-  values: SheetValue[][],
-): Promise<void> {
-  const url = valuesUrl(env, sheetRange(env, "A1:G1"), ":append")
-  url.searchParams.set("valueInputOption", "RAW")
-  url.searchParams.set("insertDataOption", "INSERT_ROWS")
-  const response = await sheetsRequest(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ majorDimension: "ROWS", values }),
-  })
-  if (!response.ok) {
-    throw new Error(`Google Sheets append failed with ${response.status}`)
-  }
-}
-
 type SheetProperties = { sheetId: number; title: string }
 
 async function listSheets(env: Env, accessToken: string): Promise<SheetProperties[]> {
-  const url = spreadsheetUrl(env)
-  url.searchParams.set("fields", "sheets.properties(sheetId,title)")
-  const response = await sheetsRequest(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  })
-  const metadata: unknown = await response.json()
-  if (!response.ok || !isRecord(metadata) || !Array.isArray(metadata.sheets)) {
-    throw new Error(`Google Sheets metadata read failed with ${response.status}`)
-  }
-  return metadata.sheets.flatMap((value) =>
-    isRecord(value) &&
-    isRecord(value.properties) &&
-    typeof value.properties.sheetId === "number" &&
-    typeof value.properties.title === "string"
-      ? [{ sheetId: value.properties.sheetId, title: value.properties.title }]
-      : [],
-  )
-}
-
-async function batchUpdate(env: Env, accessToken: string, requests: unknown[]): Promise<void> {
-  const response = await sheetsRequest(new URL(`${spreadsheetUrl(env)}:batchUpdate`), {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ requests }),
-  })
-  if (!response.ok) {
-    throw new Error(`Google Sheets batch update failed with ${response.status}`)
-  }
+  const { sheets } = await checkinSheet(env, accessToken).metadata<{ sheets: { properties: SheetProperties }[] }>("sheets.properties(sheetId,title)")
+  return sheets.map(({ properties }) => properties)
 }
 
 export async function sortCheckins(env: Env, accessToken: string): Promise<void> {
@@ -251,7 +165,7 @@ export async function sortCheckins(env: Env, accessToken: string): Promise<void>
   const sheet = sheets.find((candidate) => candidate.title === env.GOOGLE_SHEET_NAME)
   if (!sheet) throw new Error(`Google Sheet ${env.GOOGLE_SHEET_NAME} was not found`)
 
-  await batchUpdate(env, accessToken, [
+  await checkinSheet(env, accessToken).batchUpdate([
     {
       sortRange: {
         range: {
@@ -266,38 +180,14 @@ export async function sortCheckins(env: Env, accessToken: string): Promise<void>
   ])
 }
 
-function timeZoneParts(timestamp: number, timeZone: string): Record<string, number> {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(timestamp)
-
-  return Object.fromEntries(
-    parts
-      .filter((part) => part.type !== "literal")
-      .map((part) => [part.type, Number.parseInt(part.value, 10)]),
-  )
-}
-
 export function timestampForSheet(timestamp: number, timeZone: string): number {
   const { year, month, day, hour, minute, second } = timeZoneParts(timestamp, timeZone)
-  return Date.UTC(year, month - 1, day, hour, minute, second) / 86_400_000 + 25_569
+  return toSheetSerial(Date.UTC(year, month - 1, day, hour, minute, second))
 }
 
 export function dateKeyForSheetTimestamp(timestamp: SheetValue): string | null {
   if (typeof timestamp !== "number" || !Number.isFinite(timestamp)) return null
-  return new Date((timestamp - 25_569) * 86_400_000).toISOString().slice(0, 10)
-}
-
-export function dateKeyInTimeZone(timestamp: number, timeZone: string): string {
-  const { year, month, day } = timeZoneParts(timestamp, timeZone)
-  return `${year.toString().padStart(4, "0")}-${month.toString().padStart(2, "0")}-${day.toString().padStart(2, "0")}`
+  return new Date(fromSheetSerial(timestamp)).toISOString().slice(0, 10)
 }
 
 // A kiosk check-in, with its timestamp already in Sheet form.
@@ -312,7 +202,7 @@ export type CheckinEntry = {
 }
 
 export async function appendCheckins(env: Env, accessToken: string, entries: CheckinEntry[]): Promise<void> {
-  await appendRows(env, accessToken, entries.map((entry) => [
+  await checkinSheet(env, accessToken).append(sheetRange(env, "A1:G1"), entries.map((entry) => [
     entry.timestamp,
     entry.name,
     entry.email,
@@ -331,17 +221,12 @@ export async function updateCheckinRow(
   row: CheckinRow,
   values: { name: string; email: string; affiliation: string; memberId: string; phone: string },
 ): Promise<void> {
-  const url = valuesUrl(env, sheetRange(env, `A${row.rowNumber}:F${row.rowNumber}`))
-  url.searchParams.set("valueRenderOption", "UNFORMATTED_VALUE")
-  url.searchParams.set("dateTimeRenderOption", "SERIAL_NUMBER")
-  const response = await sheetsRequest(url, { headers: { Authorization: `Bearer ${accessToken}` } })
-  const payload: unknown = await response.json()
-  if (!response.ok || !isRecord(payload)) throw new Error(`Google Sheets read failed with ${response.status}`)
-  const cells = Array.isArray(payload.values) && Array.isArray(payload.values[0]) ? payload.values[0] : []
+  const sheet = checkinSheet(env, accessToken)
+  const cells = (await sheet.values(sheetRange(env, `A${row.rowNumber}:F${row.rowNumber}`), SERIAL_VALUES)).values?.[0] ?? []
   if (sheetValue(cells[0]) !== row.timestamp || stringValue(cells[2]).trim().toLowerCase() !== row.email) {
     throw new Error(`Check-in row ${row.rowNumber} changed while syncing`)
   }
-  await updateValues(env, accessToken, `B${row.rowNumber}:F${row.rowNumber}`, [
+  await sheet.update(sheetRange(env, `B${row.rowNumber}:F${row.rowNumber}`), [
     [values.name, values.email, values.phone, values.affiliation, values.memberId],
   ])
 }
@@ -350,22 +235,13 @@ export async function updateCheckinRow(
 export type WaiverRow = { timestamp: SheetValue; name: string; email: string; eventId: string }
 
 export async function readWaivers(env: Env, accessToken: string): Promise<WaiverRow[]> {
-  const url = valuesUrl(env, `${quoteSheetTitle(WAIVER_SHEET_NAME)}!A2:G`)
-  url.searchParams.set("valueRenderOption", "UNFORMATTED_VALUE")
-  url.searchParams.set("dateTimeRenderOption", "SERIAL_NUMBER")
-  const response = await sheetsRequest(url, { headers: { Authorization: `Bearer ${accessToken}` } })
-  const payload: unknown = await response.json()
-  if (!response.ok || !isRecord(payload)) throw new Error(`Google Sheets waiver read failed with ${response.status}`)
-  const values = Array.isArray(payload.values) ? payload.values : []
-  return values.map((row) => {
-    const source = Array.isArray(row) ? row : []
-    return {
-      timestamp: sheetValue(source[0]),
-      name: stringValue(source[1]).trim(),
-      email: stringValue(source[2]).trim().toLowerCase(),
-      eventId: stringValue(source[6]).trim(),
-    }
-  })
+  const { values = [] } = await checkinSheet(env, accessToken).values(`${quoteSheetTitle(WAIVER_SHEET_NAME)}!A2:G`, SERIAL_VALUES)
+  return values.map((source) => ({
+    timestamp: sheetValue(source[0]),
+    name: stringValue(source[1]).trim(),
+    email: stringValue(source[2]).trim().toLowerCase(),
+    eventId: stringValue(source[6]).trim(),
+  }))
 }
 
 export async function appendWaiver(
@@ -379,7 +255,7 @@ export async function appendWaiver(
   const text = (value: string) => ({ userEnteredValue: { stringValue: value } })
 
   // The timestamp stays a date serial so reads can compare it, with the format Sheets uses for form responses.
-  await batchUpdate(env, accessToken, [
+  await checkinSheet(env, accessToken).batchUpdate([
     {
       appendCells: {
         sheetId: sheet.sheetId,

@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from "react"
-import { XIcon } from "lucide-react"
+import { useState, type FormEvent } from "react"
 import { Button } from "../components/ui/button"
 import { Input } from "../components/ui/input"
-import { largeButtonClass } from "../lib/sizes"
 import { StylePicker } from "../events/StylePicker"
+import { SiteDialog } from "./components/SiteDialog"
 
 const blank = { title: "", groupName: "", date: "", startTime: "", endTime: "", location: "", city: "Ithaca", price: "", url: "", email: "" }
 
@@ -17,21 +16,10 @@ export function RequestEvent() {
 }
 
 function RequestDialog({ onClose }: { onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null)
   const [fields, setFields] = useState(blank)
   const [styles, setStyles] = useState<string[]>([])
   const [state, setState] = useState<"idle" | "saving" | "done">("idle")
   const [error, setError] = useState("")
-  useEffect(() => {
-    const element = dialog.current!
-    // React removes the dialog before the browser can return focus, so focus goes back to the button by hand.
-    const opener = document.activeElement as HTMLElement | null
-    element.showModal()
-    element.querySelector<HTMLInputElement>('input[name="title"]')!.focus()
-    const previous = document.body.style.overflow
-    document.body.style.overflow = "hidden"
-    return () => { element.close(); document.body.style.overflow = previous; opener?.focus() }
-  }, [])
   const field = (name: keyof typeof blank) => ({ name, value: fields[name], onChange: (e: { target: { value: string } }) => setFields(current => ({ ...current, [name]: e.target.value })) })
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
@@ -44,13 +32,11 @@ function RequestDialog({ onClose }: { onClose: () => void }) {
     } catch { setError("Check your connection and try again.") }
     setState("idle")
   }
-  return <dialog ref={dialog} className="event-dialog" aria-labelledby="request-title" onCancel={onClose} onClick={e => { if (e.target === dialog.current) onClose() }}>
-    <div className="event-dialog-body">
-      <Button type="button" variant="ghost" size="icon" className="dialog-close" aria-label="Close request" onClick={onClose}><XIcon /></Button>
+  return <SiteDialog labelledBy="request-title" closeLabel="Close request" onClose={onClose}>
       <h2 id="request-title">{state === "done" ? "Thanks for the request!" : "Request an event"}</h2>
       {state === "done" ? <>
         <p className="event-muted">An organizer will review it before it appears on this page.</p>
-        <Button type="button" autoFocus className={largeButtonClass} onClick={onClose}>Done</Button>
+        <Button type="button" autoFocus size="lg" onClick={onClose}>Done</Button>
       </> : <form onSubmit={submit} className="event-form request-form">
         <label>Event<Input required maxLength={160} {...field("title")} /></label>
         <label>Group or host<Input required maxLength={120} {...field("groupName")} /></label>
@@ -68,8 +54,7 @@ function RequestDialog({ onClose }: { onClose: () => void }) {
         <label>Link<Input type="url" maxLength={2000} placeholder="https://" {...field("url")} /></label>
         <label>Your email<Input type="email" required maxLength={254} autoComplete="email" {...field("email")} /></label>
         {error && <p role="alert" className="event-error">{error}</p>}
-        <Button type="submit" className={`mt-1 ${largeButtonClass}`} disabled={state === "saving"}>{state === "saving" ? "Sending…" : "Send request"}</Button>
+        <Button type="submit" size="lg" className="mt-1" disabled={state === "saving"}>{state === "saving" ? "Sending…" : "Send request"}</Button>
       </form>}
-    </div>
-  </dialog>
+  </SiteDialog>
 }

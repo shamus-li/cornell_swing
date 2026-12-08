@@ -1,6 +1,12 @@
+import type { Options } from 'ky'
+import { HttpError } from '../lib/http'
+import { cloudflare } from '../redirects/cloudflare'
+
 // The officer who gets check-in alerts. Cloudflare only delivers to verified Email Routing destination
 // addresses, so saving an address asks Cloudflare to send it a verification email.
-export class AlertEmailError extends Error {}
+export class AlertEmailError extends HttpError {
+  constructor(message: string) { super(502, message) }
+}
 
 type Address = { email: string; verified: string | null }
 type CloudflareResult<T> = { result: T; result_info?: { total_pages?: number } }
@@ -18,19 +24,15 @@ export async function sendAlert(env: Env, subject: string, paragraphs: string[])
   })
 }
 
-async function cloudflare<T>(env: Env, path: string, init?: RequestInit): Promise<CloudflareResult<T>> {
-  const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/email/routing/addresses${path}`, {
-    ...init,
-    headers: { authorization: `Bearer ${env.REDIRECT_API_TOKEN}`, 'content-type': 'application/json' },
-  })
-  const data = await response.json().catch(() => null) as (CloudflareResult<T> & { success?: boolean; errors?: { message?: string }[] }) | null
-  if (!response.ok || !data?.success) throw new AlertEmailError(data?.errors?.map(error => error.message).filter(Boolean).join('; ') || `Cloudflare returned ${response.status}`)
-  return data
+// Cloudflare's refusals all answer the manager with 502.
+async function addresses<T>(env: Env, path: string, options?: Options): Promise<CloudflareResult<T>> {
+  try { return await cloudflare(env, `/email/routing/addresses${path}`, options) as CloudflareResult<T> }
+  catch (error) { throw error instanceof HttpError ? new AlertEmailError(error.message) : error }
 }
 
 async function findAddress(env: Env, email: string): Promise<Address | undefined> {
   for (let page = 1; ; page++) {
-    const { result, result_info } = await cloudflare<Address[]>(env, `?per_page=50&page=${page}`)
+    const { result, result_info } = await addresses<Address[]>(env, `?per_page=50&page=${page}`)
     const match = result.find(address => address.email.toLowerCase() === email)
     if (match || page >= (result_info?.total_pages ?? 1)) return match
   }
@@ -42,7 +44,7 @@ export async function alertEmailStatus(env: Env): Promise<{ email: string; verif
 }
 
 export async function saveAlertEmail(env: Env, email: string): Promise<{ email: string; verified: boolean }> {
-  const address = await findAddress(env, email) ?? (await cloudflare<Address>(env, '', { method: 'POST', body: JSON.stringify({ email }) })).result
+  const address = await findAddress(env, email) ?? (await addresses<Address>(env, '', { method: 'post', json: { email } })).result
   await env.EVENTS_DB.prepare('UPDATE settings SET alertEmail = ? WHERE id = 1').bind(email).run()
   return { email, verified: !!address.verified }
 }

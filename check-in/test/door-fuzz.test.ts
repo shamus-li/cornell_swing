@@ -4,6 +4,7 @@ import { HttpResponse, http } from "msw"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { handleApiRequest } from "../worker"
+import { callApi } from "./api"
 import { storeMemberCache } from "../worker/cache"
 import { syncPayments } from "../../src/events/square"
 import { resetEventsDb } from "./events-db"
@@ -30,8 +31,8 @@ function random(seed: number) {
 }
 
 const post = (path: string, body: unknown) =>
-  handleApiRequest(new Request(`https://example.com/check-in/api/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }), env)
-const get = (path: string) => handleApiRequest(new Request(`https://example.com/check-in/api/${path}`), env)
+  callApi(new Request(`https://example.com/check-in/api/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }))
+const get = (path: string) => callApi(new Request(`https://example.com/check-in/api/${path}`))
 const advance = (seconds: number) => vi.setSystemTime(Date.now() + seconds * 1000)
 
 type Person = { attendee: { memberId: null; name: string; email: string; phone: string; affiliation: string }; ticketId: string; plan: "card" | "lost-return" | "no-return" | "cancel-then-cash" | "switch-ticket" | "cash" | "cash-retry" | "two-laptops" }

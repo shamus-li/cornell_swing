@@ -15,10 +15,11 @@ export async function assignSlug(db: D1Database, id: string, event: Pick<EventRe
     const slug = attempt === 1 ? base : attempt === 2 && year ? `${base}-${year}` : `${base}-${attempt}`
     const owner = await db.prepare('SELECT eventId FROM event_slugs WHERE slug = ?').bind(slug).first<string>('eventId')
     if (owner && owner !== id) continue
-    await db.batch([
+    // Another save may have taken the slug since the check, so the event takes it only if it owns it.
+    const [, taken] = await db.batch([
       db.prepare('INSERT INTO event_slugs (slug, eventId) VALUES (?, ?) ON CONFLICT DO NOTHING').bind(slug, id),
-      db.prepare('UPDATE events SET slug = ? WHERE id = ?').bind(slug, id),
+      db.prepare('UPDATE events SET slug = ?1 WHERE id = ?2 AND EXISTS (SELECT 1 FROM event_slugs WHERE slug = ?1 AND eventId = ?2)').bind(slug, id),
     ])
-    return slug
+    if (taken.meta.changes) return slug
   }
 }

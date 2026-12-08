@@ -5,6 +5,8 @@ import { HttpResponse, http } from "msw"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import worker, {
+  ATTENDANCE_SYNC_STATE_KEY,
+  ATTENDANCE_SYNC_STATE_VERSION,
   handleApiRequest,
   handleCheckin,
   handleCheckinStatus,
@@ -18,10 +20,6 @@ import {
   timestampForSheet,
 } from "../worker/google"
 import { MEMBER_ID_PATTERN } from "../worker/member-id"
-import {
-  ATTENDANCE_SYNC_STATE_KEY,
-  ATTENDANCE_SYNC_STATE_VERSION,
-} from "../worker/sync-state"
 import { resetEventsDb } from "./events-db"
 import { FakeNotion, FakeSheets } from "./fakes"
 import { network } from "./network"
@@ -30,11 +28,12 @@ const TEST_TIMESTAMP = Date.parse("2026-08-25T23:00:00Z") // 7pm in New York
 const HOUR = 60 * 60 * 1000
 const ADA_MEMBER_ID = "Ada_00000001"
 const GRACE_MEMBER_ID = "Grace_000001"
-const SHAMUS_MEMBER_ID = "Shamus_00001"
+const SAM_MEMBER_ID = "Sam_00001"
 const MISSING_MEMBER_ID = "Missing_0001"
 
 const token = async () => "test-access-token"
 const serialFor = (timestamp: number) => timestampForSheet(timestamp, "America/New_York")
+const streamed = (text: string) => new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(text)); controller.close() } })
 
 beforeEach(async () => {
   for (const id of await listDurableObjectIds(env.ATTENDANCE_SYNC)) {
@@ -346,6 +345,25 @@ describe("check-in", () => {
     expect(await status("signed@cornell.edu")).toMatchObject({ checkedIn: false, next: { waiver: null } })
   })
 
+  it("checks in with one request, sending anyone with a waiver to sign to it first", async () => {
+    useFakes()
+    await env.MEMBER_CACHE.put("campusgroups:v1", JSON.stringify({
+      uploadedAt: "2026-10-01T00:00:00.000Z",
+      people: { "signed@cornell.edu": { member: true, generalRisk: true } },
+    }))
+    const checkIn = async (overrides: Record<string, unknown>) => {
+      const response = await handleCheckin(checkinRequest({ memberId: null, waiverFirst: true, ...overrides }), env, TEST_TIMESTAMP)
+      return [response.status, await response.json()]
+    }
+
+    expect(await checkIn({ email: "signed@cornell.edu", affiliation: "Staff" })).toEqual([201, { message: "Checked in", next: { waiver: null, joinCampusGroups: false } }])
+    expect(await checkIn({ email: "unknown@cornell.edu", affiliation: "Staff" })).toEqual([428, { message: "Sign the waiver first", next: { waiver: "cornell", joinCampusGroups: true } }])
+    expect(await checkIn({ email: "guest@example.com" })).toEqual([428, { message: "Sign the waiver first", next: { waiver: null, joinCampusGroups: false } }])
+    // After the waiver the kiosk asks without waiverFirst, as kiosks on the old page always do.
+    expect((await handleCheckin(checkinRequest({ memberId: null, email: "guest@example.com" }), env, TEST_TIMESTAMP)).status).toBe(201)
+    expect(await checkIn({ email: "guest@example.com" })).toEqual([409, { message: "Already checked in", next: { waiver: null, joinCampusGroups: false } }])
+  })
+
   it("records a first-time attendee with a generated durable member ID and tonight's event", async () => {
     const { sheets } = useFakes()
 
@@ -521,17 +539,17 @@ describe("check-in", () => {
   it("recovers the durable member ID from an exact email when the client omits it", async () => {
     const { sheets } = useFakes()
     await cacheMembers({
-      id: SHAMUS_MEMBER_ID,
-      name: "Shamus Li",
-      email: "wl757@cornell.edu",
+      id: SAM_MEMBER_ID,
+      name: "Sam Rivera",
+      email: "sam@example.com",
       affiliation: "Graduate/Professional Student",
     })
 
     const response = await handleCheckin(
       checkinRequest({
         memberId: null,
-        name: "Shamus Li",
-        email: "wl757@cornell.edu",
+        name: "Sam Rivera",
+        email: "sam@example.com",
         affiliation: "Graduate/Professional Student",
       }),
       env,
@@ -540,7 +558,7 @@ describe("check-in", () => {
     await flush()
 
     expect(response.status).toBe(201)
-    expect(sheets.rows[0][5]).toBe(SHAMUS_MEMBER_ID)
+    expect(sheets.rows[0][5]).toBe(SAM_MEMBER_ID)
   })
 
   it("links a typed check-in to the one member with that name and no email", async () => {
@@ -600,7 +618,7 @@ describe("check-in", () => {
     await cacheMembers(
       { id: ADA_MEMBER_ID, name: "Ada Lovelace", email: "shared@example.com", affiliation: "Community Member" },
       { id: GRACE_MEMBER_ID, name: "Grace Hopper", email: "shared@example.com", affiliation: "Community Member" },
-      { id: SHAMUS_MEMBER_ID, name: "Shamus Li", email: "wl757@cornell.edu", affiliation: "Staff" },
+      { id: SAM_MEMBER_ID, name: "Sam Rivera", email: "sam@example.com", affiliation: "Staff" },
     )
     const message = async (overrides: Record<string, unknown>) => {
       const response = await handleCheckin(checkinRequest(overrides), env, TEST_TIMESTAMP)
@@ -609,7 +627,7 @@ describe("check-in", () => {
 
     expect(await message({ memberId: null, name: "Someone Else", email: "shared@example.com" }))
       .toEqual([400, "More than one member uses that email. Pick your name from the list."])
-    expect(await message({ email: "wl757@cornell.edu" })).toEqual([400, "That email belongs to another member."])
+    expect(await message({ email: "sam@example.com" })).toEqual([400, "That email belongs to another member."])
   })
 
   it("handles concurrent check-ins without losing either", async () => {
@@ -676,6 +694,14 @@ describe("check-in", () => {
       TEST_TIMESTAMP,
     )
     expect(oversized.status).toBe(413)
+
+    // A chunked body says nothing about its size up front.
+    const chunked = await handleCheckin(
+      new Request("https://example.com/check-in/api/checkins", { method: "POST", body: streamed(`{"name":"${"a".repeat(8192)}"}`) }),
+      env,
+      TEST_TIMESTAMP,
+    )
+    expect(chunked.status).toBe(413)
 
     await flush()
     expect(sheets.appends).toBe(0)
@@ -853,7 +879,7 @@ describe("nightly sync", () => {
     ])
   })
 
-  it("backfills every event when upgrading a legacy checkpoint", async () => {
+  it("resyncs every event when the stored sync state has an older version", async () => {
     const { sheets, notion } = useFakes()
     const august24 = notion.addEvent("2026-08-24")
     const august31 = notion.addEvent("2026-08-31")
@@ -877,10 +903,10 @@ describe("nightly sync", () => {
       [serialFor(Date.parse("2026-08-24T23:00:00Z")), "Earlier Name", "ella@example.com", "", "Community Member", ADA_MEMBER_ID],
       [serialFor(Date.parse("2026-08-31T23:00:00Z")), "Ella Kramer", "ella@example.com", "", "Community Member", ADA_MEMBER_ID],
     )
-    const legacyFingerprints = sheets.rows.map((row) => JSON.stringify(row))
+    const oldFingerprints = sheets.rows.map((row) => JSON.stringify(row))
     await env.MEMBER_CACHE.put(
       ATTENDANCE_SYNC_STATE_KEY,
-      JSON.stringify({ version: 1, fingerprints: legacyFingerprints }),
+      JSON.stringify({ version: 1, fingerprints: oldFingerprints }),
     )
 
     expect(await runNightlySync(env, token)).toEqual({ synced: 2, failed: 0 })
@@ -912,7 +938,7 @@ describe("nightly sync", () => {
     expect(notion.members[0].name).toBe("Changed in the Sheet")
   })
 
-  it("overwrites newer Notion details from a legacy Sheet row", async () => {
+  it("overwrites newer Notion details from a Sheet row without a Member ID", async () => {
     const { sheets, notion } = useFakes()
     notion.addMember({
       memberId: ADA_MEMBER_ID,

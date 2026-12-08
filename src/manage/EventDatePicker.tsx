@@ -5,7 +5,7 @@ import { Button } from "../components/ui/button"
 import { Calendar } from "../components/ui/calendar"
 import { Popover, PopoverContent, PopoverTrigger } from "../components/ui/popover"
 
-// shadcn/ui Date Picker composition, bound to the event's local YYYY-MM-DD value. `after` limits the
+// A date picker bound to the event's local YYYY-MM-DD value. `after` limits the
 // calendar to later days, and `clearable` adds an X that empties the value.
 export function EventDatePicker({ id, value, onChange, disabled, clearable = false, icon = true, placeholder = "TBA", label = "Date", after }: { id?: string; value: string; onChange: (value: string) => void; disabled?: boolean; clearable?: boolean; icon?: boolean; placeholder?: string; label?: string; after?: string }) {
   const [open, setOpen] = useState(false)

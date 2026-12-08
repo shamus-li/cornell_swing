@@ -1,3 +1,5 @@
+import { isRecord } from '../lib/is-record'
+
 export type RedirectCode = 301 | 302
 export type Redirect = { source: string; destination: string; code: RedirectCode }
 
@@ -28,10 +30,6 @@ export function parseRedirects(value: unknown): Redirect[] {
     redirects.set(redirect.source, redirect)
   }
   return [...redirects.values()]
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function isHttpUrl(value: string): boolean {

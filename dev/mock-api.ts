@@ -3,6 +3,7 @@ import { createElement } from "react"
 import { renderToString } from "react-dom/server"
 import { DancesPage } from "../src/site/DancesPage"
 import { EventPage } from "../src/site/EventPage"
+import { render } from "../src/site/entry-server"
 import { todayInNewYork, validateEvent, type ManagedEvent } from "../src/events/model"
 import { baseSlug } from "../src/events/slugs"
 import { activity, danceFeeds, eventRsvps, events as sampleEvents, finance, outsideEvents, places, redirects as sampleRedirects, serviceAccountEmail, sheet, square } from "./mock-data"
@@ -47,7 +48,6 @@ async function saveEvent(req: IncomingMessage, id?: string) {
 
 async function respond(req: IncomingMessage, path: string): Promise<object | null> {
   const method = req.method ?? "GET"
-  if (path === "/api/events") return { events: published() }
   const rsvp = path.match(/^\/api\/events\/([^/]+)\/rsvp$/)
   if (rsvp) { (rsvps[rsvp[1]] ??= []).push({ ...await body(req), createdAt: new Date().toISOString() }); return { success: true } }
   if (path === "/api/event-requests") return { success: true }
@@ -148,8 +148,12 @@ function fill(html: string, script: string, data: object, page: string) {
     .replace(/(<main id="root"[^>]*>)(<\/main>)/, (_, open, close) => open + page + close)
 }
 
-export function renderPage(html: string, originalUrl: string) {
+export async function renderPage(html: string, originalUrl: string) {
   const today = todayInNewYork()
+  if (html.includes("<!--app-html-->")) {
+    const page = await render({ events: published(), today })
+    return html.replace("<!--app-html-->", () => page.html).replace("<!--social-image-->", () => page.socialImage).replace("<!--schedule-data-->", () => page.scheduleData)
+  }
   if (html.includes('id="dances-data"')) {
     const data = { events: published(), outside: outside.filter(event => event.published && event.date >= today), today }
     return fill(html, "dances-data", data, renderToString(createElement(DancesPage, data)))

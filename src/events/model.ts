@@ -1,4 +1,6 @@
 import { isValidEmail } from '../lib/email'
+import { dateKeyInTimeZone } from '../lib/dates'
+import { formatDollars } from '../lib/money'
 
 type EventKind = 'normal' | 'special'
 
@@ -46,8 +48,7 @@ type EventInput = Omit<EventRecord, 'id' | 'updatedAt'>
 export type ManagedEvent = EventRecord & { rsvpCount: number }
 export interface RSVP { name: string; email: string; createdAt: string }
 
-const dateFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' })
-export const todayInNewYork = (now = new Date()) => dateFormatter.format(now)
+export const todayInNewYork = (now = new Date()) => dateKeyInTimeZone(now.getTime(), 'America/New_York')
 // Formats 24-hour HH:MM as "8:00 PM".
 export function formatTime(time: string): string {
   const [hour, minute] = time.split(':')
@@ -108,11 +109,10 @@ export function formatEventLocation({ room, location, city }: Pick<EventRecord, 
   return [room, location, city !== 'Ithaca' && !location.includes(city) && city].filter(Boolean).join(', ') || 'TBA'
 }
 
-const formatPrice = (price: string) => `$${Number(price).toFixed(Number.isInteger(Number(price)) ? 0 : 2)}`
 // ["Student $5", "General $10"]; ["Free"] when every ticket is free.
 export function formatEventPrices({ tickets = [] }: Pick<EventRecord, 'tickets'>): string[] {
   if (tickets.length && tickets.every(ticket => Number(ticket.price) === 0)) return ['Free']
-  return tickets.map(ticket => `${ticket.name} ${Number(ticket.price) ? formatPrice(ticket.price) : 'free'}`)
+  return tickets.map(ticket => `${ticket.name} ${Number(ticket.price) ? formatDollars(Number(ticket.price)) : 'free'}`)
 }
 // A Google Maps search for a place in upstate New York.
 export const mapsSearchUrl = (place: string) => `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${place}, NY`)}`

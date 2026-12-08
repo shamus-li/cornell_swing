@@ -5,7 +5,7 @@ import { http, HttpResponse } from 'msw'
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { resetEventsDb } from '../../check-in/test/events-db'
 import worker from './worker'
-import { fileNow, syncSquare } from './square'
+import { fileNow, syncSquare, withFilingLock } from './square'
 import type { EventActivity, FinanceOverview } from './finance'
 
 vi.mock('../../check-in/worker/google', async (importOriginal) => ({
@@ -124,23 +124,34 @@ describe('Square feed', () => {
   })
   it('charges an amount an officer types on the paired Terminal, and cancels it', async () => {
     const sent: { order?: unknown; checkout?: unknown } = {}
+    const keys: string[] = []
     network.use(
-      http.post('https://connect.squareup.com/v2/orders', async ({ request }) => { sent.order = await request.json(); return HttpResponse.json({ order: { id: 'order-1' } }) }),
-      http.post('https://connect.squareup.com/v2/terminals/checkouts', async ({ request }) => { sent.checkout = await request.json(); return HttpResponse.json({ checkout: { id: 'checkout-1', status: 'PENDING' } }) }),
+      http.post('https://connect.squareup.com/v2/orders', async ({ request }) => { sent.order = await request.json(); keys.push((sent.order as { idempotency_key: string }).idempotency_key); return HttpResponse.json({ order: { id: 'order-1' } }) }),
+      http.post('https://connect.squareup.com/v2/terminals/checkouts', async ({ request }) => { sent.checkout = await request.json(); keys.push((sent.checkout as { idempotency_key: string }).idempotency_key); return HttpResponse.json({ checkout: { id: 'checkout-1', status: 'PENDING' } }) }),
       http.post('https://connect.squareup.com/v2/terminals/checkouts/checkout-1/cancel', () => HttpResponse.json({ checkout: { id: 'checkout-1', status: 'CANCELED' } })),
     )
     const charge = (body: unknown) => worker.fetch(new Request(`${origin}/manage/api/square/terminal/charge`, { method: 'POST', body: JSON.stringify(body), headers: { origin, 'content-type': 'application/json', 'Cf-Access-Jwt-Assertion': managerToken } }), env)
-    expect((await charge({ amount: '12.50' })).status).toBe(409)
+    expect((await charge({ amount: '12.50', key: 'try-1' })).status).toBe(409)
     await env.EVENTS_DB.exec("UPDATE square_connection SET deviceId = 'terminal-1', locationId = 'door'")
-    expect((await charge({ amount: '' })).status).toBe(400)
+    expect((await charge({ amount: '', key: 'try-1' })).status).toBe(400)
+    expect((await charge({ amount: '12.50' })).status).toBe(400)
+    expect((await charge({ amount: '12.50', key: 'k'.repeat(37) })).status).toBe(400)
     // Waits while the Terminal is showing a door payment.
     await env.EVENTS_DB.prepare("INSERT INTO door_charges (id, eventId, sessionDate, email, attendee, ticketName, amount, days, checkoutKey, createdAt) VALUES ('door', 'haunt', '2026-10-17', 'ada@example.edu', '{}', 'General', 1500, 1, 'key', '')").run()
-    expect((await charge({ amount: '12.50' })).status).toBe(409)
+    expect((await charge({ amount: '12.50', key: 'try-1' })).status).toBe(409)
     await env.EVENTS_DB.exec("DELETE FROM door_charges")
-    expect(await (await charge({ amount: '12.50', item: ' T-shirt ' })).json()).toEqual({ id: 'checkout-1' })
+    expect(await (await charge({ amount: '12.50', item: ' T-shirt ', key: 'try-1' })).json()).toEqual({ id: 'checkout-1' })
+    // A retry after a lost response sends Square the same keys, so it queues no second checkout.
+    await charge({ amount: '12.50', item: ' T-shirt ', key: 'try-1' })
+    expect(keys).toEqual(['order-try-1', 'try-1', 'order-try-1', 'try-1'])
     expect(sent.order).toMatchObject({ order: { location_id: 'door', line_items: [{ name: 'T-shirt', base_price_money: { amount: 1250 } }] } })
     expect(sent.checkout).toMatchObject({ checkout: { amount_money: { amount: 1250 }, order_id: 'order-1', device_options: { device_id: 'terminal-1' } } })
-    await charge({ amount: '3' })
+    // A retry whose checkout has since ended is refused, so the page can't show someone else's sale as paid.
+    network.use(http.post('https://connect.squareup.com/v2/terminals/checkouts', () => HttpResponse.json({ checkout: { id: 'checkout-1', status: 'COMPLETED' } }), { once: true }))
+    const ended = await charge({ amount: '12.50', item: ' T-shirt ', key: 'try-1' })
+    expect(ended.status).toBe(409)
+    expect(await ended.json()).toMatchObject({ code: 'ended' })
+    await charge({ amount: '3', key: 'try-2' })
     expect(sent.order).toMatchObject({ order: { line_items: [{ name: 'Custom Amount', base_price_money: { amount: 300 } }] } })
     expect(await (await manage('/square/terminal/charge/checkout-1', 'DELETE')).json()).toEqual({ status: 'CANCELED' })
   })
@@ -274,9 +285,23 @@ describe('Square feed', () => {
     expect((await link({ id: 'sheet-0', date: '2026-09-18', amount: 10, description: 'Fall 26 The Lindy Haunt: Cash Profits', eventId: 'haunt' })).status).toBe(409)
     expect(ledger).toEqual([])
   })
+  it('counts a Square sale in the fiscal year of its New York date', async () => {
+    network.use(http.get('https://sheets.googleapis.com/v4/spreadsheets/:id/values:batchGet', () => HttpResponse.json({ valueRanges: [{ values: [] }, { values: [['Square', 0, 0, 0, 0]] }, { values: [[0]] }] }), { once: true }))
+    // 9 PM on July 31 in New York, the last day of the previous fiscal year.
+    await env.EVENTS_DB.prepare("INSERT INTO square_payments (id, paidAt, amount, fee, cash, note) VALUES ('late', '2026-08-01T01:00:00Z', 1000, 0, 0, '')").run()
+    const overview = await (await manage('/finance?fresh=1')).json() as FinanceOverview
+    expect(overview.accounts.find(account => account.name === 'Square Checking')?.check).toEqual({ source: 'Square sales', difference: 0 })
+  })
   it('refuses to file while another filing is running', async () => {
     await env.EVENTS_DB.prepare("INSERT INTO filing_lock (id, until) VALUES (1, ?)").bind(new Date(Date.now() + 60_000).toISOString()).run()
     expect((await manage('/finance/file', 'POST')).status).toBe(409)
+    await env.EVENTS_DB.exec('DELETE FROM filing_lock')
+  })
+  it('keeps a newer writer\'s lock when a writer that ran past its lock finishes', async () => {
+    const newer = new Date(Date.now() + 10 * 60_000).toISOString()
+    // Another writer took the lock after this one's ran out.
+    await withFilingLock(env, async () => { await env.EVENTS_DB.prepare('UPDATE filing_lock SET until = ?').bind(newer).run() })
+    expect(await env.EVENTS_DB.prepare('SELECT until FROM filing_lock').first('until')).toBe(newer)
     await env.EVENTS_DB.exec('DELETE FROM filing_lock')
   })
   it('asks to connect again once Square access is removed', async () => {

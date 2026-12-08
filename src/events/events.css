@@ -6,7 +6,7 @@
 .event-meta, .event-muted, .event-eyebrow { color: var(--muted-foreground); }
 .event-meta { display: grid; gap: 2px; margin: 8px 0 12px; }
 .event-meta p { margin: 0; }
-/* A small grey icon before a detail, like Luma's event listings. */
+/* A small grey icon before a detail. */
 .icon-line { display: flex; gap: 8px; }
 /* A price never breaks across lines; the line wraps between them. */
 .price { white-space: nowrap; }

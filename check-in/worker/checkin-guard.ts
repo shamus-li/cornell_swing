@@ -1,14 +1,9 @@
 import { DurableObject } from "cloudflare:workers"
 
-import {
-  appendCheckins,
-  type CheckinEntry,
-  checkinId,
-  createCachedGoogleAccessTokenProvider,
-  getGoogleAccessToken,
-  readCheckinIds,
-} from "./google"
+import { appendCheckins, type CheckinEntry, checkinId, readCheckinIds } from "./google"
+import { googleAccessToken } from "./google-token"
 import { sendAlert } from "../../src/events/alert-email"
+import { logError } from "../../src/events/logging"
 import { createMemberId } from "./member-id"
 
 type CheckinAttendee = {
@@ -25,15 +20,13 @@ const RETRY_MS = 60_000
 const ALERT_AFTER_MS = 30 * 60_000
 
 // A returning member is matched by member ID; a new attendee by email. Each event is checked into separately.
-function duplicateKeys(attendee: CheckinAttendee, eventId: string): string[] {
-  return [attendee.memberId ? `${eventId}|id:${attendee.memberId}` : `${eventId}|email:${attendee.email}`]
+function duplicateKey(attendee: CheckinAttendee, eventId: string): string {
+  return attendee.memberId ? `${eventId}|id:${attendee.memberId}` : `${eventId}|email:${attendee.email}`
 }
 
 // One guard per night. It records each check-in in its own storage and confirms it right away, then
 // copies check-ins to the Sheet in the background, retrying until Google accepts them.
 export class CheckinGuard extends DurableObject<Env> {
-  private readonly getAccessToken = createCachedGoogleAccessTokenProvider(getGoogleAccessToken)
-
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS checkin_keys (key TEXT PRIMARY KEY)")
@@ -41,8 +34,6 @@ export class CheckinGuard extends DurableObject<Env> {
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS pending (seq INTEGER PRIMARY KEY AUTOINCREMENT, entry TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)",
     )
-    // Guards used to seed themselves from the Sheet; that state is no longer needed.
-    ctx.storage.sql.exec("DROP TABLE IF EXISTS guard_state")
   }
 
   private hasKey(key: string): boolean {
@@ -52,7 +43,7 @@ export class CheckinGuard extends DurableObject<Env> {
   // Whether this attendee already checked into the event. The kiosk asks before showing the
   // participant waiver, so nobody signs a second waiver only to be told they're already checked in.
   async isCheckedIn(attendee: CheckinAttendee, eventId: string): Promise<boolean> {
-    return duplicateKeys(attendee, eventId).some((key) => this.hasKey(key))
+    return this.hasKey(duplicateKey(attendee, eventId))
   }
 
   // Returns the Member ID the check-in was recorded under, which is new for a first-timer, or null if they were
@@ -61,7 +52,7 @@ export class CheckinGuard extends DurableObject<Env> {
     const memberId = attendee.memberId ?? createMemberId()
     const entry: CheckinEntry = { ...attendee, memberId, eventId, timestamp }
     const created = this.ctx.storage.transactionSync(() => {
-      if (duplicateKeys(attendee, eventId).some((key) => this.hasKey(key))) return false
+      if (this.hasKey(duplicateKey(attendee, eventId))) return false
       for (const key of [`${eventId}|id:${memberId}`, `${eventId}|email:${attendee.email}`]) {
         this.ctx.storage.sql.exec("INSERT OR IGNORE INTO checkin_keys (key) VALUES (?)", key)
       }
@@ -85,7 +76,7 @@ export class CheckinGuard extends DurableObject<Env> {
     if (!pending.length) return
     const lastSeq = pending.at(-1)!.seq
     try {
-      const token = accessToken ?? await this.getAccessToken(this.env)
+      const token = accessToken ?? await googleAccessToken(this.env)
       let entries = pending.map(({ entry }) => JSON.parse(entry) as CheckinEntry)
       if (pending.some(({ attempts }) => attempts > 0)) {
         const present = await readCheckinIds(this.env, token)
@@ -119,7 +110,7 @@ export class CheckinGuard extends DurableObject<Env> {
       ])
       await this.ctx.storage.put("alerted", true)
     } catch (alertError) {
-      console.error(JSON.stringify({ message: "stuck check-in alert failed", error: String(alertError) }))
+      logError("stuck check-in alert failed", alertError)
     }
   }
 }

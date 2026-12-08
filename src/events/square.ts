@@ -1,14 +1,18 @@
+import ky, { isHTTPError } from 'ky'
 import { chargeForPayment, isAwaitingPayment, settleCardCharge, UNSENT_CASH } from '../../check-in/worker/door'
 import { findSession } from '../../check-in/worker/events'
 import { sendAlert } from './alert-email'
-import { dateKeyInTimeZone, timestampForSheet } from '../../check-in/worker/google'
+import { timestampForSheet } from '../../check-in/worker/google'
 import { upsertLedgerRows, type LedgerRow } from './ledger'
 import { logError } from './logging'
+import { academicYearStart } from './model'
+import { dateKeyInTimeZone } from '../lib/dates'
+import { formatDollars } from '../lib/money'
 
 // An officer connects the club's Square account from the Settings tab. The site then reads its payments
 // each morning and files them on the Balance Sheet, records door cash in Square, and sends card charges to the
 // door's Square Terminal (terminal.ts).
-export const VERSION = '2025-01-23'
+const VERSION = '2025-01-23'
 // Payments are listed again for this long, so refunds and fees that settle later still reach the Balance Sheet.
 const RELIST_MS = 3 * 86_400_000
 const FILE_NOW_RELIST_MS = 365 * 86_400_000
@@ -24,6 +28,21 @@ type Tokens = { access_token: string; refresh_token: string; expires_at: string;
 
 class SquareAuthError extends Error {}
 
+// Square's API. Requests go out once, with no time limit unless the caller sets one: a retry would keep someone
+// waiting at the door. A refusal fails with Square's explanation, and its status in response.status.
+export const squareApi = (env: Env, token?: string) => ky.create({
+  prefix: env.SQUARE_API,
+  headers: { 'Square-Version': VERSION, ...token && { Authorization: `Bearer ${token}` } },
+  retry: 0,
+  timeout: false,
+  hooks: { beforeError: [({ error }) => { if (isHTTPError(error)) error.message = `Square returned ${error.response.status}: ${JSON.stringify(error.data)}`; return error }] },
+})
+
+// Turns the refusals that mean the connection no longer works into SquareAuthError.
+const authErrors = (...statuses: number[]) => (error: unknown): never => {
+  throw isHTTPError(error) && statuses.includes(error.response.status) ? new SquareAuthError(error.message, { cause: error }) : error
+}
+
 const redirectUri = (origin: string) => `${origin}/manage/square/callback`
 
 export function squareConnectUrl(env: Env, origin: string, state: string): string {
@@ -32,20 +51,11 @@ export function squareConnectUrl(env: Env, origin: string, state: string): strin
   return url.toString()
 }
 
-async function oauth(env: Env, params: Record<string, string>): Promise<Tokens> {
-  const response = await fetch(`${env.SQUARE_API}/oauth2/token`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Square-Version': VERSION }, body: JSON.stringify({ client_id: env.SQUARE_APPLICATION_ID, client_secret: env.SQUARE_APPLICATION_SECRET, ...params }) })
-  if (response.status === 400 || response.status === 401) throw new SquareAuthError(await response.text())
-  if (!response.ok) throw new Error(`Square returned ${response.status}`)
-  return response.json() as Promise<Tokens>
-}
+const oauth = (env: Env, params: Record<string, string>) =>
+  squareApi(env).post('oauth2/token', { json: { client_id: env.SQUARE_APPLICATION_ID, client_secret: env.SQUARE_APPLICATION_SECRET, ...params } }).json<Tokens>().catch(authErrors(400, 401))
 
-async function api<T>(env: Env, token: string, path: string): Promise<T> {
-  const response = await fetch(`${env.SQUARE_API}${path}`, { headers: { Authorization: `Bearer ${token}`, 'Square-Version': VERSION } })
-  // 403 means the connection lacks a permission the site now needs, so it has to be made again.
-  if (response.status === 401 || response.status === 403) throw new SquareAuthError(await response.text())
-  if (!response.ok) throw new Error(`Square returned ${response.status}`)
-  return response.json() as Promise<T>
-}
+// 403 means the connection lacks a permission the site now needs, so it has to be made again.
+const api = <T>(env: Env, token: string, path: string) => squareApi(env, token).get(path).json<T>().catch(authErrors(401, 403))
 
 export async function connectSquare(env: Env, origin: string, code: string): Promise<void> {
   const tokens = await oauth(env, { grant_type: 'authorization_code', code, redirect_uri: redirectUri(origin) })
@@ -59,7 +69,7 @@ export async function connectSquare(env: Env, origin: string, code: string): Pro
 export async function disconnectSquare(env: Env): Promise<void> {
   const merchantId = await env.EVENTS_DB.prepare('SELECT merchantId FROM square_connection').first<string>('merchantId')
   await env.EVENTS_DB.prepare('DELETE FROM square_connection').run()
-  if (merchantId) await fetch(`${env.SQUARE_API}/oauth2/revoke`, { method: 'POST', headers: { Authorization: `Client ${env.SQUARE_APPLICATION_SECRET}`, 'Content-Type': 'application/json', 'Square-Version': VERSION }, body: JSON.stringify({ client_id: env.SQUARE_APPLICATION_ID, merchant_id: merchantId }) })
+  if (merchantId) await squareApi(env).post('oauth2/revoke', { headers: { Authorization: `Client ${env.SQUARE_APPLICATION_SECRET}` }, json: { client_id: env.SQUARE_APPLICATION_ID, merchant_id: merchantId }, throwHttpErrors: false })
 }
 
 // The saved cash row takes Square's ID, so the next sync recognizes the payment instead of adding it again.
@@ -82,20 +92,15 @@ export async function sendUnsentCash(env: Env): Promise<void> {
     for (const row of results) {
       const chargeId = row.id.slice(UNSENT_CASH.length)
       const money = { amount: row.amount, currency: 'USD' }
-      const response = await fetch(`${env.SQUARE_API}/v2/payments`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'Square-Version': VERSION },
-        body: JSON.stringify({ idempotency_key: chargeId, source_id: 'CASH', amount_money: money, cash_details: { buyer_supplied_money: money }, reference_id: chargeId, note: row.note }),
-        signal: AbortSignal.timeout(SEND_CASH_TIMEOUT_MS),
+      const sent = await squareApi(env, token).post('v2/payments', {
+        json: { idempotency_key: chargeId, source_id: 'CASH', amount_money: money, cash_details: { buyer_supplied_money: money }, reference_id: chargeId, note: row.note },
+        timeout: SEND_CASH_TIMEOUT_MS,
+      }).json<{ payment: Payment }>().catch((error: unknown) => {
+        // Square refused this one payment, which shouldn't hold up the others.
+        if (!isHTTPError(error) || error.response.status !== 400) throw error
+        logError('Square refused door cash', error)
       })
-      // Square refused this one payment, which shouldn't hold up the others.
-      if (response.status === 400) {
-        logError('Square refused door cash', new Error(await response.text()))
-        continue
-      }
-      if (!response.ok) throw new Error(`Square returned ${response.status}`)
-      const { payment } = await response.json() as { payment: Payment }
-      await linkCash(env, chargeId, payment.id)
+      if (sent) await linkCash(env, chargeId, sent.payment.id)
     }
   } catch (error) {
     logError('Door cash not sent to Square', error)
@@ -110,13 +115,11 @@ export async function refundCash(env: Env, paymentId: string, key: string): Prom
   const amount = await env.EVENTS_DB.prepare('SELECT amount FROM square_payments WHERE id = ?').bind(paymentId).first<number>('amount')
   if (!amount) return true
   if (!token) return false
-  const response = await fetch(`${env.SQUARE_API}/v2/refunds`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'Square-Version': VERSION },
-    body: JSON.stringify({ idempotency_key: key, payment_id: paymentId, amount_money: { amount, currency: 'USD' }, reason: 'Ticket corrected in the club manager' }),
-  })
-  if (!response.ok) {
-    logError('Square refused a door cash refund', new Error(await response.text()))
+  try {
+    await squareApi(env, token).post('v2/refunds', { json: { idempotency_key: key, payment_id: paymentId, amount_money: { amount, currency: 'USD' }, reason: 'Ticket corrected in the club manager' } })
+  } catch (error) {
+    if (!isHTTPError(error)) throw error
+    logError('Square refused a door cash refund', error)
     return false
   }
   await env.EVENTS_DB.prepare('UPDATE square_payments SET amount = 0, synced = 0 WHERE id = ?').bind(paymentId).run()
@@ -124,6 +127,9 @@ export async function refundCash(env: Env, paymentId: string, key: string): Prom
 }
 
 type SeenPayment = { amount: number; fee: number }
+
+// Marks the order of a charge an officer sends to the Terminal, so the sync doesn't take its payment for a door sale.
+export const manualOrderKey = (orderId: string) => `manual-order:${orderId}`
 
 async function savePayment(env: Env, payment: Payment, seen?: SeenPayment): Promise<void> {
   const amount = payment.amount_money.amount - (payment.refunded_money?.amount ?? 0)
@@ -136,7 +142,9 @@ async function savePayment(env: Env, payment: Payment, seen?: SeenPayment): Prom
   // Door cash whose reply from Square was lost. Its row is already saved, so the insert below changes nothing.
   if (payment.reference_id) await linkCash(env, payment.reference_id, payment.id)
   const paidAt = Date.parse(payment.created_at)
-  const charge = await chargeForPayment(env, payment.order_id, payment.amount_money.amount, paidAt)
+  // Cash and an officer's own Terminal charges are never a door card sale, so they can't settle one.
+  const manual = payment.order_id && await env.MEMBER_CACHE.get(manualOrderKey(payment.order_id))
+  const charge = payment.source_type === 'CASH' || manual ? null : await chargeForPayment(env, payment.order_id, payment.amount_money.amount, paidAt)
   const settles = charge && (charge.status === 'pending' || isAwaitingPayment(charge)) && payment.amount_money.amount === charge.amount
   // This runs first so a failed check-in leaves the payment unsaved, and the next sync tries it again.
   if (settles) await settleCardCharge(env, charge, payment.id, paidAt)
@@ -147,7 +155,7 @@ async function savePayment(env: Env, payment: Payment, seen?: SeenPayment): Prom
   if (!charge || settles || charge.paymentId === payment.id) return
   // Money came in for this person, but it doesn't match what they owe or they had already paid.
   await sendAlert(env, 'A door payment needs checking', [
-    `Square took $${(payment.amount_money.amount / 100).toFixed(2)} for ${charge.email}, whose ${charge.ticketName} ticket costs $${(charge.amount / 100).toFixed(2)} and was ${charge.status === 'pending' ? 'still waiting for payment' : `already marked ${charge.status}`}.`,
+    `Square took ${formatDollars(payment.amount_money.amount / 100, true)} for ${charge.email}, whose ${charge.ticketName} ticket costs ${formatDollars(charge.amount / 100, true)} and was ${charge.status === 'pending' ? 'still waiting for payment' : `already marked ${charge.status}`}.`,
     'They may need a refund in Square, or to be checked in by hand.',
   ]).catch((error: unknown) => logError('Door payment alert failed', error))
 }
@@ -200,14 +208,16 @@ export async function syncPayments(env: Env, relistMs = RELIST_MS): Promise<void
 // Runs one writer to the Balance Sheet at a time, because two at once could claim the same new row. Returns whether it ran.
 export async function withFilingLock(env: Env, write: () => Promise<void>): Promise<boolean> {
   const now = Date.now()
+  const until = new Date(now + FILING_LOCK_MS).toISOString()
   const lock = await env.EVENTS_DB.prepare('INSERT INTO filing_lock (id, until) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET until = ?1 WHERE until < ?2')
-    .bind(new Date(now + FILING_LOCK_MS).toISOString(), new Date(now).toISOString()).run()
+    .bind(until, new Date(now).toISOString()).run()
   if (!lock.meta.changes) return false
   try {
     await write()
     return true
   } finally {
-    await env.EVENTS_DB.prepare('DELETE FROM filing_lock').run()
+    // A writer that ran past its lock leaves the lock a newer writer took.
+    await env.EVENTS_DB.prepare('DELETE FROM filing_lock WHERE until = ?').bind(until).run()
   }
 }
 

@@ -1,7 +1,9 @@
-import { saleName, settleCardCharge, type DoorCharge } from '../../check-in/worker/door'
+import { isHTTPError } from 'ky'
+import { QUEUE_MS, saleName, settleCardCharge, type DoorCharge } from '../../check-in/worker/door'
 import type { CardReader, SquareFeed } from './finance'
 import { logError } from './logging'
-import { VERSION } from './square'
+import { manualOrderKey, squareApi } from './square'
+import { HttpError } from '../lib/http'
 
 // The club's Square Terminal at the door. An officer pairs it from the Settings tab with a device code, and every
 // laptop's card charges then wait in one line for it. If Square can't hand a charge to the Terminal, the charge
@@ -11,8 +13,6 @@ import { VERSION } from './square'
 const PICKUP_MS = 15_000
 // Laptops ask every two seconds while someone pays, so only one request at a time looks at the Terminal.
 const CHECK_EVERY_MS = 1_500
-// How long a card charge waits in line, matching the iPhone's list.
-const QUEUE_MS = 30 * 60_000
 // How often the site pings the Terminal, and how long it gets to answer before it counts as not responding.
 const PING_EVERY_MS = 60_000
 const ANSWER_MS = 10_000
@@ -22,25 +22,13 @@ type DeviceCode = { id: string; code: string; status: 'UNKNOWN' | 'UNPAIRED' | '
 type Ping = { status: Checkout['status']; device_metadata?: { battery_percentage?: string; charging_state?: string } }
 type Checkout = { id: string; status: 'PENDING' | 'IN_PROGRESS' | 'CANCEL_REQUESTED' | 'CANCELED' | 'COMPLETED'; cancel_reason?: string; payment_ids?: string[]; updated_at: string }
 
-// Square answered and refused. status 401 or 403 means the connection was made before the site asked for the Terminal.
-class SquareRefused extends Error {
-  constructor(readonly status: number, message: string) { super(message) }
-}
+// Square answered and refused. 401 or 403 means the connection was made before the site asked for the Terminal.
+const notAllowed = (error: unknown) => isHTTPError(error) && [401, 403].includes(error.response.status)
 
-export class TerminalError extends Error {
-  constructor(readonly status: number, message: string) { super(message) }
-}
+export class TerminalError extends HttpError {}
 
-async function square<T>(env: Env, token: string, path: string, body?: unknown): Promise<T> {
-  const response = await fetch(`${env.SQUARE_API}${path}`, {
-    method: body ? 'POST' : 'GET',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'Square-Version': VERSION },
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(5_000),
-  })
-  if (!response.ok) throw new SquareRefused(response.status, await response.text())
-  return response.json() as Promise<T>
-}
+const square = <T>(env: Env, token: string, path: string, body?: unknown) =>
+  squareApi(env, token)(path, { method: body ? 'post' : 'get', json: body, timeout: 5_000 }).json<T>()
 
 const connection = (env: Env) =>
   env.EVENTS_DB.prepare('SELECT accessToken, deviceId, locationId, pairingCodeId, reader FROM square_connection').first<Connection>()
@@ -71,7 +59,7 @@ export async function startPairing(env: Env): Promise<SquareFeed> {
     const { device_code: code } = await square<{ device_code: DeviceCode }>(env, row.accessToken, '/v2/devices/codes', { idempotency_key: crypto.randomUUID(), device_code: { name: 'Door', product_type: 'TERMINAL_API' } })
     await env.EVENTS_DB.prepare('UPDATE square_connection SET pairingCodeId = ?').bind(code.id).run()
   } catch (error) {
-    if (error instanceof SquareRefused && (error.status === 401 || error.status === 403)) throw new TerminalError(409, 'Disconnect and connect Square again to allow the Terminal.')
+    if (notAllowed(error)) throw new TerminalError(409, 'Disconnect and connect Square again to allow the Terminal.')
     throw error
   }
   return squareFeed(env)
@@ -105,21 +93,25 @@ async function sendToPhone(env: Env, reason: string, error?: unknown): Promise<v
   ])
 }
 
-// Puts a charge on the Terminal. The order's item reads as the attendee and event in Square, and the keys make a retry
-// after a lost answer get the same order and checkout back.
-async function sendCheckout(env: Env, row: Connection, charge: DoorCharge, key: string): Promise<void> {
-  const money = { amount: charge.amount, currency: 'USD' }
+// Puts a sale on the Terminal: an order whose item reads as `item` in Square, then a checkout that goes straight to
+// the card. `ordered` runs between the two. The keys make a retry after a lost answer get the same order and checkout back.
+async function createCheckout(env: Env, row: Connection, cents: number, item: string, key: string, ordered: (orderId: string) => Promise<unknown>): Promise<Checkout> {
+  const money = { amount: cents, currency: 'USD' }
   const { order } = await square<{ order: { id: string } }>(env, row.accessToken, '/v2/orders', {
     idempotency_key: `order-${key}`,
-    order: { location_id: row.locationId, line_items: [{ name: await saleName(env, charge), quantity: '1', base_price_money: money }] },
+    order: { location_id: row.locationId, line_items: [{ name: item, quantity: '1', base_price_money: money }] },
   })
-  // The payment sync finds the charge by its order.
-  await env.EVENTS_DB.prepare('UPDATE door_charges SET orderId = ? WHERE id = ?').bind(order.id, charge.id).run()
-  // Goes straight to asking for a card.
+  await ordered(order.id)
   const { checkout } = await square<{ checkout: Checkout }>(env, row.accessToken, '/v2/terminals/checkouts', {
     idempotency_key: key,
     checkout: { amount_money: money, order_id: order.id, device_options: quickCheckout(row.deviceId) },
   })
+  return checkout
+}
+
+// Puts a door charge on the Terminal, its item reading as the attendee and event. The payment sync finds the charge by its order.
+async function sendCheckout(env: Env, row: Connection, charge: DoorCharge, key: string): Promise<void> {
+  const checkout = await createCheckout(env, row, charge.amount, await saleName(env, charge), key, orderId => env.EVENTS_DB.prepare('UPDATE door_charges SET orderId = ? WHERE id = ?').bind(orderId, charge.id).run())
   await env.EVENTS_DB.prepare('UPDATE door_charges SET checkoutId = ? WHERE id = ? AND checkoutKey = ?').bind(checkout.id, charge.id, key).run()
 }
 
@@ -133,7 +125,7 @@ async function checkActive(env: Env, row: Connection, charge: DoorCharge): Promi
     try {
       await sendCheckout(env, row, charge, charge.checkoutKey!)
     } catch (error) {
-      if (error instanceof SquareRefused || waited > PICKUP_MS) await sendToPhone(env, 'Square refused the charge', error)
+      if (isHTTPError(error) || waited > PICKUP_MS) await sendToPhone(env, 'Square refused the charge', error)
     }
     return
   }
@@ -174,7 +166,7 @@ export async function advanceTerminal(env: Env): Promise<void> {
     const key = crypto.randomUUID()
     await env.EVENTS_DB.prepare('UPDATE door_charges SET checkoutKey = ?, sentAt = ? WHERE id = ?').bind(key, new Date(now).toISOString(), next.id).run()
     await sendCheckout(env, row, { ...next, sentAt: new Date(now).toISOString() }, key).catch(async (error: unknown) => {
-      if (error instanceof SquareRefused) await sendToPhone(env, 'Square refused the charge', error)
+      if (isHTTPError(error)) await sendToPhone(env, 'Square refused the charge', error)
       else logError('Square Terminal send failed', error)
     })
   } catch (error) {
@@ -201,28 +193,21 @@ async function onTerminal<T>(send: () => Promise<T>): Promise<T> {
   try {
     return await send()
   } catch (error) {
-    if (!(error instanceof SquareRefused)) throw error
-    if (error.status === 401 || error.status === 403) throw new TerminalError(409, 'Disconnect and connect Square again to allow the Terminal.')
+    if (!isHTTPError(error)) throw error
+    if (notAllowed(error)) throw new TerminalError(409, 'Disconnect and connect Square again to allow the Terminal.')
     logError('Square refused a manual charge', error)
     throw new TerminalError(502, 'Square refused the charge. Check that the Terminal is paired and signed in.')
   }
 }
 
-export async function sendCharge(env: Env, cents: number, item: string): Promise<{ id: string }> {
+export async function sendCharge(env: Env, cents: number, item: string, key: string): Promise<{ id: string }> {
   const row = await connection(env)
   if (!row?.deviceId) throw new TerminalError(409, 'Pair the Terminal first.')
   if (await env.EVENTS_DB.prepare('SELECT 1 FROM door_charges WHERE checkoutKey IS NOT NULL').first()) throw new TerminalError(409, 'The Terminal is taking a door payment. Try again when it’s done.')
-  const key = crypto.randomUUID()
-  const money = { amount: cents, currency: 'USD' }
   return onTerminal(async () => {
-    const { order } = await square<{ order: { id: string } }>(env, row.accessToken, '/v2/orders', {
-      idempotency_key: `order-${key}`,
-      order: { location_id: row.locationId, line_items: [{ name: item, quantity: '1', base_price_money: money }] },
-    })
-    const { checkout } = await square<{ checkout: Checkout }>(env, row.accessToken, '/v2/terminals/checkouts', {
-      idempotency_key: key,
-      checkout: { amount_money: money, order_id: order.id, device_options: quickCheckout(row.deviceId) },
-    })
+    const checkout = await createCheckout(env, row, cents, item, key, orderId => env.MEMBER_CACHE.put(manualOrderKey(orderId), '1', { expirationTtl: 7 * 24 * 60 * 60 }))
+    // A retry whose first try reached Square gets that checkout back. If it has already ended, it was someone else's sale.
+    if (checkout.status === 'COMPLETED' || checkout.status === 'CANCELED') throw new TerminalError(409, 'Your last try at this charge already ended on the Terminal. Check Square to see whether it was paid, then charge again.', 'ended')
     return { id: checkout.id }
   })
 }

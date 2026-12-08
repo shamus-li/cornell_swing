@@ -27,7 +27,9 @@ beforeAll(() => {
       return HttpResponse.json({ payment: { id: `square-${sent.length}` } })
     }),
     http.post('https://connect.squareup.com/v2/refunds', async ({ request }) => {
-      const body = await request.json() as { payment_id: string; amount_money: { amount: number } }
+      const body = await request.json() as { idempotency_key: string; payment_id: string; amount_money: { amount: number } }
+      // Square refuses longer keys.
+      if (body.idempotency_key.length > 45) return HttpResponse.json({ errors: [{ code: 'VALUE_TOO_LONG' }] }, { status: 400 })
       refunds.push({ paymentId: body.payment_id, amount: body.amount_money.amount })
       return HttpResponse.json({ refund: { id: `refund-${refunds.length}`, status: 'COMPLETED' } })
     }),
@@ -73,6 +75,13 @@ describe('changing a ticket from the manager', () => {
   it('records cash a volunteer chose to pay', async () => {
     await setDoorTicket(env, 'haunt', 'Ruby_0000001', 'volunteer', 500)
     expect(await charges()).toEqual([{ ticketName: 'Volunteer', amount: 500, status: 'cash', paymentId: 'square-1' }])
+  })
+
+  it('keeps one ticket when two officers change it at once', async () => {
+    await env.EVENTS_DB.prepare('DELETE FROM square_connection').run()
+    const results = await Promise.allSettled([setDoorTicket(env, 'haunt', 'Ruby_0000001', 'general', 0), setDoorTicket(env, 'haunt', 'Ruby_0000001', 'student', 0)])
+    expect(results.filter(result => result.status === 'rejected')).toHaveLength(1)
+    expect((await charges()).filter(charge => charge.status !== 'canceled')).toHaveLength(1)
   })
 
   it('leaves a card sale to Square', async () => {

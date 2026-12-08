@@ -122,7 +122,7 @@ it("does not publish a mistyped time or a lesson that ends before it starts", as
   expect(onSave).not.toHaveBeenCalled()
 })
 
-it("preserves the exact legacy description when only location changes", async () => {
+it("keeps a hand-formatted description as written when only the location changes", async () => {
   const onSave = vi.fn(async (_draft: EventRecord) => {})
   const original = { ...event, description: "**Advanced**: Swingouts\n\n\n**Beginner:** Basics\n\nKeep this note." }
   const container = await render(original, onSave)

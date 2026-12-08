@@ -1,7 +1,6 @@
 import { useEffect } from "react"
 
 import { Button } from "@shared/components/ui/button"
-import { largeButtonClass } from "@shared/lib/sizes"
 
 export const KIOSK_TIMEOUT_MS = 30_000
 
@@ -13,7 +12,7 @@ export function TimedButton({ onClick, children }: { onClick: () => void; childr
     return () => window.clearTimeout(timeout)
   }, [])
   return (
-    <Button className={`relative overflow-hidden ${largeButtonClass}`} onClick={onClick}>
+    <Button size="lg" className="relative overflow-hidden" onClick={onClick}>
       <span
         aria-hidden="true"
         className="absolute inset-0 origin-right bg-white/35"

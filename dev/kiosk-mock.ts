@@ -1,8 +1,8 @@
 import type { Member, NextSteps, WaiverBlock } from "@/lib/checkin"
 import { searchMembers } from "@/lib/member-search"
 
-// Dev-only stand-in for the check-in API, loaded by /check-in/?mock. Nothing reaches the Sheet,
-// Notion, or CampusGroups. Add &waiver=changed to see the kiosk skip the waiver when the form
+// Stands in for the check-in API in the browser, loaded by /check-in/?mock and /check-in/door/?mock under
+// `npm run dev`. Nothing reaches the Sheet, Notion, or CampusGroups. Add &waiver=changed to see the kiosk skip the waiver when the form
 // changed, &waiver=down for the sign-on-your-phone fallback when CampusGroups is down, or
 // &waiver=refuses for that fallback after signing. Add &priced for an event with tickets to buy, or
 // &events for a day with several events to choose from. Add &terminal to pay by card on the Square Terminal, where one
@@ -11,17 +11,17 @@ import { searchMembers } from "@/lib/member-search"
 // Jeff Bishop still needs the General Risk waiver and Ada Lovelace has signed it.
 
 const MEMBERS: Member[] = [
-  { id: "mock-ada", name: "Ada Lovelace", email: "ada@cornell.edu", phone: "(607) 555-0101", affiliation: "Undergraduate Student" },
-  { id: "mock-grace", name: "Grace Hopper", email: "gh@cornell.edu", phone: "(607) 555-0102", affiliation: "Faculty" },
-  { id: "mock-jeff", name: "Jeff Bishop", email: "jpb@cornell.edu", phone: "(607) 555-0103", affiliation: "Staff" },
+  { id: "mock-ada", name: "Ada Lovelace", email: "ada@example.edu", phone: "(607) 555-0101", affiliation: "Undergraduate Student" },
+  { id: "mock-grace", name: "Grace Hopper", email: "grace@example.edu", phone: "(607) 555-0102", affiliation: "Faculty" },
+  { id: "mock-jeff", name: "Jeff Bishop", email: "jeff@example.edu", phone: "(607) 555-0103", affiliation: "Staff" },
   { id: "mock-nora", name: "Nora Murphy", email: "nora@example.com", phone: "(607) 555-0104", affiliation: "Community Member" },
   { id: "mock-alan", name: "Alan Turing", email: "alan@example.com", phone: "(607) 555-0105", affiliation: "Alumni" },
 ]
 
 // Stands in for the uploaded CampusGroups list.
 const CAMPUSGROUPS: Record<string, { member: boolean; generalRisk: boolean }> = {
-  "ada@cornell.edu": { member: true, generalRisk: true },
-  "gh@cornell.edu": { member: false, generalRisk: true },
+  "ada@example.edu": { member: true, generalRisk: true },
+  "grace@example.edu": { member: false, generalRisk: true },
 }
 
 // The waiver as CampusGroups showed it on October 6, 2026.
@@ -128,10 +128,6 @@ async function respond(url: string, init: RequestInit = {}): Promise<Response> {
     await wait(150)
     return json({ members: searchMembers(MEMBERS, body.q, {}) })
   }
-  if (path.endsWith("api/checkins/status")) {
-    await wait(300)
-    return json({ checkedIn: checkedIn.has(checkinKey), next: nextSteps(body.email, body.affiliation) })
-  }
   if (path.endsWith("api/door/queue")) {
     return json({ applicationId: "mock-app", justPaid, charges: [...doorCharges.values()].map(({ id, body: person, ticketName, amount, createdAt, verifying }) => ({ id, label: person.name, ticketName, amount, note: `${person.name} · Sweater Weather Swing`, createdAt, verifying })) })
   }
@@ -173,6 +169,7 @@ async function respond(url: string, init: RequestInit = {}): Promise<Response> {
     await wait(400)
     const next = nextSteps(body.email, body.affiliation)
     if (checkedIn.has(checkinKey)) return json({ message: "Already checked in", next }, 409)
+    if (body.waiverFirst && (next.waiver || body.affiliation === "Community Member" || body.affiliation === "Alumni")) return json({ message: "Sign the waiver first", next }, 428)
     if (priced) return json({ message: "Choose a ticket", event: chosen.title, tickets: MOCK_TICKETS }, 402)
     checkedIn.add(checkinKey)
     return json({ message: "Checked in", next }, 201)

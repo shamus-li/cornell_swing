@@ -2,9 +2,7 @@ import { FormEvent, useEffect, useRef, useState } from "react"
 
 import campusGroupsQrUrl from "../../assets/campusgroups-qr.png"
 
-import { SiteBrand } from "@shared/site/components/SiteBrand"
 import { Button } from "@shared/components/ui/button"
-import { largeButtonClass } from "@shared/lib/sizes"
 import {
   Combobox,
   ComboboxContent,
@@ -17,6 +15,7 @@ import { Input } from "@shared/components/ui/input"
 import { Person } from "@shared/components/ui/person"
 import { QrCallout } from "@shared/components/ui/qr-callout"
 import PhoneInput from "react-phone-number-input/input"
+import { KioskPage, KioskQuestion } from "@/KioskPage"
 import { Payment } from "@/Payment"
 import { TimedButton } from "@/TimedButton"
 import { forgetWaiver, GeneralRiskWaiver, NonCornellWaiver, preloadWaiver } from "@/Waiver"
@@ -30,15 +29,15 @@ import {
 import {
   AFFILIATION_LABELS,
   AFFILIATIONS,
-  eventQuery,
+  failureMessage,
   hasUnusualNameCapitalization,
-  isConnectionError,
   isValidEmail,
   isValidName,
   normalizeName,
   normalizePhone,
   phoneNumberForInput,
   PARTICIPANT_WAIVER_AFFILIATIONS,
+  postJson,
   REQUEST_TIMEOUT_MS,
   type Affiliation,
   type Attendee,
@@ -57,6 +56,18 @@ const MEMBER_SEARCH_CACHE_LIMIT = 12
 const IDLE_RESET_MS = 90_000
 const EVENTS_REFRESH_MS = 60_000
 const NO_RESULTS = { key: "", members: [], failed: false }
+
+// What the kiosk shows after the form.
+type Screen =
+  | { name: "form" }
+  | { name: "waiver"; attendee: Attendee }
+  | { name: "payment"; attendee: Attendee; event: string; tickets: DoorTicket[] }
+  | { name: "confirmation"; message: string; next: NextSteps | null }
+
+const checkedIn = (attendee: Attendee) => {
+  const firstName = attendee.name.split(/\s+/)[0]
+  return firstName ? `Checked in, ${firstName}!` : "Checked in!"
+}
 
 function memberSearchKey(query: string): string {
   return query.toLocaleLowerCase()
@@ -94,14 +105,12 @@ export default function App() {
   const [nameTouched, setNameTouched] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [message, setMessage] = useState("")
-  const [confirmation, setConfirmation] = useState<string | null>(() =>
+  const [screen, setScreen] = useState<Screen>(() =>
     import.meta.env.DEV && new URLSearchParams(window.location.search).get("preview") === "success"
-      ? "Checked in!"
-      : null,
+      ? { name: "confirmation", message: "Checked in!", next: null }
+      : { name: "form" },
   )
-  const [next, setNext] = useState<NextSteps | null>(null)
-  const [waiverAttendee, setWaiverAttendee] = useState<Attendee | null>(null)
-  const [payment, setPayment] = useState<{ attendee: Attendee; event: string; tickets: DoorTicket[] } | null>(null)
+  const [cardWaiting, setCardWaiting] = useState(false)
   // Null until the day's events have loaded.
   const [choices, setChoices] = useState<EventChoice[] | null>(null)
   // Stays chosen from one attendee to the next; reloading the page asks again.
@@ -116,8 +125,7 @@ export default function App() {
   }, [affiliation, eventId])
 
   // Only refreshed while the form is empty, so the event can't change under someone checking in.
-  const hasEntry = !!(name || email || phone || affiliation || waiverAttendee || payment)
-  const isIdle = !hasEntry && !confirmation
+  const isIdle = screen.name === "form" && !(name || email || phone || affiliation)
   useEffect(() => {
     if (!isIdle) return
     let active = true
@@ -261,105 +269,44 @@ export default function App() {
     }
     setIsSubmitting(true)
     // Someone already checked in tonight goes straight to "Already checked in" instead of seeing a waiver again.
-    const status = await checkinStatus(attendee)
-    if (typeof status === "string") {
-      setMessage(status)
-    } else if (status.checkedIn) {
-      setNext(status.next)
-      setConfirmation("Already checked in")
-    } else if (status.next.waiver === "cornell" || PARTICIPANT_WAIVER_AFFILIATIONS.includes(affiliation)) {
-      setWaiverAttendee(attendee)
-    } else {
-      const error = await checkIn(attendee)
-      if (error) setMessage(error)
-    }
+    const error = await checkIn(attendee, true)
+    if (error) setMessage(error)
     setIsSubmitting(false)
   }
 
-  // Asks whether the attendee already checked in tonight and what they still need to do; returns an
-  // error message when it can't tell.
-  async function checkinStatus(attendee: Attendee): Promise<{ checkedIn: boolean; next: NextSteps } | string> {
+  // Records the check-in and shows the confirmation; returns an error message when it fails. With waiverFirst,
+  // someone who still has a waiver to sign is sent to it instead, and checked in once it's signed.
+  async function checkIn(attendee: Attendee, waiverFirst = false): Promise<string | null> {
     try {
-      const response = await fetch(`api/checkins/status${eventQuery(eventId)}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify(attendee),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      })
-      const payload = (await response.json().catch(() => ({}))) as { message?: string; checkedIn: boolean; next: NextSteps }
-      if (!response.ok) throw new Error(payload.message || "Check-in failed")
-      return payload
-    } catch (error) {
-      console.error(error)
-      return isConnectionError(error)
-        ? "Couldn't reach the server. Check the Wi-Fi connection and try again."
-        : error instanceof Error
-          ? error.message
-          : "Check-in failed. Please try again."
-    }
-  }
-
-  // Records the check-in and shows the confirmation; returns an error message when it fails.
-  async function checkIn(attendee: Attendee): Promise<string | null> {
-    try {
-      const response = await fetch(`api/checkins${eventQuery(eventId)}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify(attendee),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      })
+      const response = await postJson("checkins", { ...attendee, waiverFirst }, eventId)
       const payload = (await response.json().catch(() => ({}))) as { message?: string; next?: NextSteps; event?: string; tickets?: DoorTicket[] }
-      if (response.status === 402) {
-        setWaiverAttendee(null)
-        setPayment({ attendee, event: payload.event!, tickets: payload.tickets! })
-        return null
+      if (response.status === 428) setScreen({ name: "waiver", attendee })
+      else if (response.status === 402) setScreen({ name: "payment", attendee, event: payload.event!, tickets: payload.tickets! })
+      else if (response.ok || response.status === 409) {
+        setScreen({ name: "confirmation", message: response.status === 409 ? "Already checked in" : checkedIn(attendee), next: payload.next ?? null })
+      } else {
+        console.error(`Check-in failed with ${response.status}`)
+        return payload.message || "Check-in failed"
       }
-      if (!response.ok && response.status !== 409) {
-        throw new Error(payload.message || "Check-in failed")
-      }
-
-      setNext(payload.next ?? null)
-      setWaiverAttendee(null)
-      const firstName = attendee.name.split(/\s+/)[0]
-      setConfirmation(
-        response.status === 409
-          ? "Already checked in"
-          : firstName
-            ? `Checked in, ${firstName}!`
-            : "Checked in!",
-      )
       return null
     } catch (error) {
       console.error(error)
-      return isConnectionError(error)
-        ? "Couldn't reach the server. Check the Wi-Fi connection and try again."
-        : error instanceof Error
-          ? error.message
-          : "Check-in failed. Please try again."
+      return failureMessage(error)
     }
-  }
-
-  function confirmPayment(attendee: Attendee, steps: NextSteps | null) {
-    const firstName = attendee.name.split(/\s+/)[0]
-    setPayment(null)
-    setNext(steps)
-    setConfirmation(firstName ? `Checked in, ${firstName}!` : "Checked in!")
   }
 
   function resetForm() {
     forgetWaiver()
     clearSelectedMember()
-    setWaiverAttendee(null)
-    setPayment(null)
-    setConfirmation(null)
-    setNext(null)
+    setScreen({ name: "form" })
   }
 
   // A half-filled form clears itself after 90 seconds without a touch, keypress, or scroll, so the next
-  // person at the kiosk never sees it. Waivers take longer to read and sign, often on a phone, so a
-  // waiver screen stays until the attendee taps a button.
+  // person at the kiosk never sees it. Waivers take longer to read and sign, often on a phone, and a
+  // card can take a while at the reader, so those screens stay until they end.
+  const timesOut = (screen.name === "form" && !isIdle) || (screen.name === "payment" && !cardWaiting)
   useEffect(() => {
-    if (confirmation || !hasEntry || waiverAttendee) return
+    if (!timesOut) return
     const events = ["pointerdown", "keydown", "input", "scroll"]
     let timeout = window.setTimeout(resetForm, IDLE_RESET_MS)
     const restart = () => {
@@ -371,13 +318,12 @@ export default function App() {
       window.clearTimeout(timeout)
       for (const type of events) window.removeEventListener(type, restart, true)
     }
-  }, [confirmation, hasEntry, waiverAttendee])
+  }, [timesOut])
 
-  if (confirmation) {
+  if (screen.name === "confirmation") {
     return (
-      <main className="mx-auto flex min-h-svh w-full max-w-[620px] flex-col items-center justify-center gap-6 px-5 py-12 text-center sm:gap-8">
-        <h1 className="text-[length:var(--title-font-size)] leading-tight font-bold">{confirmation}</h1>
-        {next?.joinCampusGroups && (
+      <KioskQuestion title={screen.message} className="items-center text-center sm:gap-8">
+        {screen.next?.joinCampusGroups && (
           <QrCallout
             title="Join Swing Syndicate on CampusGroups"
             detail="Scan to become a member."
@@ -385,227 +331,203 @@ export default function App() {
           />
         )}
         <TimedButton onClick={resetForm}>Check in another person</TimedButton>
-      </main>
+      </KioskQuestion>
     )
   }
 
-  if (payment) {
+  if (screen.name === "payment") {
     return (
       <Payment
-        attendee={payment.attendee}
+        attendee={screen.attendee}
         eventId={eventId}
-        event={payment.event}
-        tickets={payment.tickets}
-        onPaid={(steps) => confirmPayment(payment.attendee, steps)}
+        event={screen.event}
+        tickets={screen.tickets}
+        onPaid={(next) => setScreen({ name: "confirmation", message: checkedIn(screen.attendee), next })}
         onLeave={resetForm}
+        onCardWaiting={setCardWaiting}
       />
     )
   }
 
-  if (waiverAttendee) {
+  if (screen.name === "waiver") {
+    const { attendee } = screen
+    const back = () => setScreen({ name: "form" })
     return (
-      <div className="mx-auto min-h-svh w-full max-w-[620px] px-5 pb-12">
-        <header className="flex h-16 items-center">
-          <SiteBrand link={false} />
-        </header>
-        <main className="pt-12">
-          {PARTICIPANT_WAIVER_AFFILIATIONS.includes(waiverAttendee.affiliation) ? (
-            <NonCornellWaiver
-              name={waiverAttendee.name}
-              email={waiverAttendee.email}
-              phone={waiverAttendee.phone}
-              eventId={eventId}
-              onBack={() => setWaiverAttendee(null)}
-              onComplete={() => checkIn(waiverAttendee)}
-            />
-          ) : (
-            <GeneralRiskWaiver
-              onBack={() => setWaiverAttendee(null)}
-              onComplete={() => checkIn(waiverAttendee)}
-            />
-          )}
-        </main>
-      </div>
+      <KioskPage>
+        {PARTICIPANT_WAIVER_AFFILIATIONS.includes(attendee.affiliation) ? (
+          <NonCornellWaiver
+            name={attendee.name}
+            email={attendee.email}
+            phone={attendee.phone}
+            eventId={eventId}
+            onBack={back}
+            onComplete={() => checkIn(attendee)}
+          />
+        ) : (
+          <GeneralRiskWaiver onBack={back} onComplete={() => checkIn(attendee)} />
+        )}
+      </KioskPage>
     )
   }
 
   if (!choices) {
     return (
-      <div className="mx-auto min-h-svh w-full max-w-[620px] px-5 pb-12">
-        <header className="flex h-16 items-center">
-          <SiteBrand link={false} />
-        </header>
-        <main className="pt-12">
-          <p className="text-base text-muted-foreground" role="status">Loading today's events…</p>
-        </main>
-      </div>
+      <KioskPage>
+        <p className="text-base text-muted-foreground" role="status">Loading today's events…</p>
+      </KioskPage>
     )
   }
 
   if (severalEvents && !eventId) {
     return (
-      <div className="mx-auto min-h-svh w-full max-w-[620px] px-5 pb-12">
-        <header className="flex h-16 items-center">
-          <SiteBrand link={false} />
-        </header>
-        <main className="pt-12">
-          <h1 className="mb-6 text-[length:var(--title-font-size)] leading-tight font-bold">Choose an event</h1>
-          <div className="flex flex-col gap-3">
-            {choices.map((option) => (
-              <button key={option.id} type="button" className="flex min-h-16 flex-col justify-center rounded-lg border bg-background px-4 py-3 text-left text-lg transition-colors hover:bg-muted" onClick={() => setPickedEvent(option.id)}>
-                <span className="font-medium">{option.title}</span>
-                <span className="text-sm text-muted-foreground">{option.time}</span>
-              </button>
-            ))}
-          </div>
-        </main>
-      </div>
+      <KioskPage title="Choose an event">
+        <div className="flex flex-col gap-3">
+          {choices.map((option) => (
+            <button key={option.id} type="button" className="flex min-h-16 flex-col justify-center rounded-lg border bg-background px-4 py-3 text-left text-lg transition-colors hover:bg-muted" onClick={() => setPickedEvent(option.id)}>
+              <span className="font-medium">{option.title}</span>
+              <span className="text-sm text-muted-foreground">{option.time}</span>
+            </button>
+          ))}
+        </div>
+      </KioskPage>
     )
   }
 
   return (
-    <div className="mx-auto min-h-svh w-full max-w-[620px] px-5 pb-12">
-      <header className="flex h-16 items-center">
-        <SiteBrand link={false} />
-      </header>
-
-      <main className="pt-12">
-        <h1 className="mb-6 text-[length:var(--title-font-size)] leading-tight font-bold">Check in</h1>
-
-        <form className="space-y-4" autoComplete="off" noValidate onSubmit={submitCheckin}>
-          {selectedMember && (
-            <div className="flex items-center justify-between gap-3 rounded-xl bg-muted px-3 py-2 text-sm">
-              <span className="min-w-0 truncate">
-                Updating {selectedMember.name || selectedMember.email}
-              </span>
-              <Button
-                type="button"
-                variant="link"
-                onClick={clearSelectedMember}
-              >
-                Not you?
-              </Button>
-            </div>
-          )}
-
-          <div>
-            <FloatingField id="name" label="Full name" filled={!!name}>
-              <Combobox<Member>
-                items={results.members}
-                filteredItems={results.members}
-                value={selectedMember}
-                inputValue={name}
-                open={memberSearchOpen && nameFocused && results.members.length > 0}
-                onOpenChange={(open) =>
-                  setMemberSearchOpen(open && !selectedMember && !!query)
-                }
-                onInputValueChange={(value, details) => {
-                  if (details.reason === "input-change") setName(value)
-                }}
-                onValueChange={chooseMember}
-                itemToStringLabel={(member) => member.name}
-                itemToStringValue={(member) => member.id}
-                isItemEqualToValue={(member, value) => member.id === value.id}
-                autoHighlight
-              >
-                <ComboboxInput
-                  id="name"
-                  name="name"
-                  className="h-14 w-full [&_[data-slot=input-group-control]]:h-full [&_[data-slot=input-group-control]]:px-3 [&_[data-slot=input-group-control]]:pt-5 [&_[data-slot=input-group-control]]:pb-1 [&_[data-slot=input-group-control]]:text-base"
-                  autoComplete="off"
-                  autoCapitalize="words"
-                  aria-describedby={showNameCasePrompt ? "name-case-prompt" : undefined}
-                  onFocus={() => setNameFocused(true)}
-                  onBlur={() => {
-                    setNameFocused(false)
-                    setName(normalizeName(name))
-                    setNameTouched(true)
-                  }}
-                  data-1p-ignore
-                  required
-                  autoFocus
-                />
-                <MemberResults />
-              </Combobox>
-            </FloatingField>
-            {showNoMatches && (
-              <p className="mt-2 px-3 text-sm leading-5 text-muted-foreground" role="status">
-                {results.failed ? "Name search isn't working right now. Fill in the form below." : "Don't see your name? Continue below."}
-              </p>
-            )}
-            {showNameCasePrompt && (
-              <p
-                id="name-case-prompt"
-                className="mt-2 px-3 text-sm leading-5 text-muted-foreground"
-                role="status"
-              >
-                Is your name capitalized?
-              </p>
-            )}
-          </div>
-
-          <FloatingField id="email" label="Email" filled={!!email}>
-            <Input
-              id="email"
-              name="email"
-              className={floatingInputClass}
-              type="email"
-              inputMode="email"
-              autoComplete="off"
-              data-1p-ignore
-              value={email}
-              onChange={(event) => setEmail(event.target.value)}
-              aria-invalid={message === "Enter a valid email."}
-              required
-            />
-          </FloatingField>
-
-          <FloatingField id="phone" label="Phone" filled={!!phone}>
-            <PhoneInput
-              id="phone"
-              name="phone"
-              className={floatingInputClass}
-              inputComponent={Input}
-              defaultCountry="US"
-              autoComplete="off"
-              data-1p-ignore
-              value={phone || undefined}
-              onChange={(value) => setPhone(value ?? "")}
-              aria-invalid={message === "Enter a valid phone number."}
-            />
-          </FloatingField>
-
-          <FloatingField id="affiliation" label="Affiliation" filled={!!affiliation}>
-            <Select
-              value={affiliation}
-              onValueChange={(value) => setAffiliation(value as Affiliation)}
+    <KioskPage title="Check in">
+      <form className="space-y-4" autoComplete="off" noValidate onSubmit={submitCheckin}>
+        {selectedMember && (
+          <div className="flex items-center justify-between gap-3 rounded-xl bg-muted px-3 py-2 text-sm">
+            <span className="min-w-0 truncate">
+              Checking in as {selectedMember.name || selectedMember.email}
+            </span>
+            <Button
+              type="button"
+              variant="link"
+              onClick={clearSelectedMember}
             >
-              <SelectTrigger
-                id="affiliation"
-                className={`${floatingInputClass} h-14! w-full [&>svg]:-mt-4`}
-                aria-invalid={message === "Choose an affiliation."}
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent position="popper" align="start">
-                {AFFILIATIONS.map((option) => (
-                  <SelectItem key={option} value={option} className="py-2">
-                    {AFFILIATION_LABELS[option]}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+              Not you?
+            </Button>
+          </div>
+        )}
+
+        <div>
+          <FloatingField id="name" label="Full name" filled={!!name}>
+            <Combobox<Member>
+              items={results.members}
+              filteredItems={results.members}
+              value={selectedMember}
+              inputValue={name}
+              open={memberSearchOpen && nameFocused && results.members.length > 0}
+              onOpenChange={(open) =>
+                setMemberSearchOpen(open && !selectedMember && !!query)
+              }
+              onInputValueChange={(value, details) => {
+                if (details.reason === "input-change") setName(value)
+              }}
+              onValueChange={chooseMember}
+              itemToStringLabel={(member) => member.name}
+              itemToStringValue={(member) => member.id}
+              isItemEqualToValue={(member, value) => member.id === value.id}
+              autoHighlight
+            >
+              <ComboboxInput
+                id="name"
+                name="name"
+                className="h-14 w-full [&_[data-slot=input-group-control]]:h-full [&_[data-slot=input-group-control]]:px-3 [&_[data-slot=input-group-control]]:pt-5 [&_[data-slot=input-group-control]]:pb-1 [&_[data-slot=input-group-control]]:text-base"
+                autoComplete="off"
+                autoCapitalize="words"
+                aria-describedby={showNameCasePrompt ? "name-case-prompt" : undefined}
+                onFocus={() => setNameFocused(true)}
+                onBlur={() => {
+                  setNameFocused(false)
+                  setName(normalizeName(name))
+                  setNameTouched(true)
+                }}
+                data-1p-ignore
+                required
+                autoFocus
+              />
+              <MemberResults />
+            </Combobox>
           </FloatingField>
+          {showNoMatches && (
+            <p className="mt-2 px-3 text-sm leading-5 text-muted-foreground" role="status">
+              {results.failed ? "Name search isn't working right now. Fill in the form below." : "Don't see your name? Continue below."}
+            </p>
+          )}
+          {showNameCasePrompt && (
+            <p
+              id="name-case-prompt"
+              className="mt-2 px-3 text-sm leading-5 text-muted-foreground"
+              role="status"
+            >
+              Is your name capitalized?
+            </p>
+          )}
+        </div>
 
-          <Button className={`w-full ${largeButtonClass}`} type="submit" disabled={isSubmitting}>
-            {isSubmitting ? "Checking in…" : "Check in"}
-          </Button>
+        <FloatingField id="email" label="Email" filled={!!email}>
+          <Input
+            id="email"
+            name="email"
+            className={floatingInputClass}
+            type="email"
+            inputMode="email"
+            autoComplete="off"
+            data-1p-ignore
+            value={email}
+            onChange={(event) => setEmail(event.target.value)}
+            aria-invalid={message === "Enter a valid email."}
+            required
+          />
+        </FloatingField>
 
-          <p className="text-destructive text-base" role="alert">
-            {message}
-          </p>
-        </form>
-      </main>
-    </div>
+        <FloatingField id="phone" label="Phone" filled={!!phone}>
+          <PhoneInput
+            id="phone"
+            name="phone"
+            className={floatingInputClass}
+            inputComponent={Input}
+            defaultCountry="US"
+            autoComplete="off"
+            data-1p-ignore
+            value={phone || undefined}
+            onChange={(value) => setPhone(value ?? "")}
+            aria-invalid={message === "Enter a valid phone number."}
+          />
+        </FloatingField>
+
+        <FloatingField id="affiliation" label="Affiliation" filled={!!affiliation}>
+          <Select
+            value={affiliation}
+            onValueChange={(value) => setAffiliation(value as Affiliation)}
+          >
+            <SelectTrigger
+              id="affiliation"
+              className={`${floatingInputClass} h-14! w-full [&>svg]:-mt-4`}
+              aria-invalid={message === "Choose an affiliation."}
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent position="popper" align="start">
+              {AFFILIATIONS.map((option) => (
+                <SelectItem key={option} value={option} className="py-2">
+                  {AFFILIATION_LABELS[option]}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </FloatingField>
+
+        <Button size="lg" className="w-full" type="submit" disabled={isSubmitting}>
+          {isSubmitting ? "Checking in…" : "Check in"}
+        </Button>
+
+        <p className="text-destructive text-base" role="alert">
+          {message}
+        </p>
+      </form>
+    </KioskPage>
   )
 }

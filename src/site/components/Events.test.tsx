@@ -3,7 +3,7 @@ import { act, StrictMode } from "react"
 import { createRoot, hydrateRoot } from "react-dom/client"
 import { renderToString } from "react-dom/server"
 import { afterEach, expect, it, vi } from "vitest"
-import { EventSections, useEvents, type EventSnapshot } from "./Events"
+import { EventSections, type EventSnapshot } from "./Events"
 import { Markdown } from "../../events/Markdown"
 
 const base = { city: "Ithaca", styles: ["Swing"], title: "Swing", date: "2099-10-17", startTime: "18:15", endTime: "22:00", location: "Dance hall", description: "**Live music**", published: true, updatedAt: "2026-09-20T12:00:00.000Z" }
@@ -40,10 +40,9 @@ it("removes raw HTML and unsafe Markdown links", () => {
   expect(html).toContain("<strong>Good</strong>")
 })
 
-it("hydrates separately rendered live event markup or refetching the server snapshot", async () => {
+it("hydrates separately rendered live event markup", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ events: snapshot.events })))
-  function Page() { const { snapshot: data } = useEvents(snapshot); return <main><h1>Swing Syndicate</h1><div id="event-sections"><EventSections {...data} /></div></main> }
+  function Page() { return <main><h1>Swing Syndicate</h1><div id="event-sections"><EventSections {...snapshot} /></div></main> }
   const page = <StrictMode><Page /></StrictMode>
   const container = document.createElement("div"); document.body.appendChild(container)
   container.innerHTML = renderToString(page)
@@ -57,7 +56,6 @@ it("hydrates separately rendered live event markup or refetching the server snap
   expect(recoverable).not.toHaveBeenCalled()
   expect(consoleError).not.toHaveBeenCalled()
   expect(container.querySelector(".event-row")).toBe(row)
-  expect(fetch).not.toHaveBeenCalled()
   await act(async () => root.unmount())
 })
 

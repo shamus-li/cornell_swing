@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Button } from "../components/ui/button"
 import { Input } from "../components/ui/input"
 import { ToggleChoice, ToggleGroupItem } from "../components/ui/toggle-group"
 import type { CardReader, SquareFeed } from "../events/finance"
 import type { ManualCharge, TerminalHealth } from "../events/terminal"
-import { api, errorMessage } from "./api"
+import { api, ApiError, errorMessage, useApi } from "./api"
+import { formatDollars } from "../lib/money"
 import { ConfirmButton } from "./ConfirmButton"
 import { PriceInput } from "./PriceInput"
 
@@ -15,17 +16,16 @@ const HEALTH_POLL_MS = 5000
 const PICKUP_MS = 15_000
 const ENDED = ["CANCELED", "COMPLETED"]
 
-const dollars = (amount: string) => Number(amount).toFixed(2).replace(/\.00$/, "")
 
 type Charge = { id: string; amount: string; sentAt: number; status: ManualCharge["status"] }
 
 // What a charge on the Terminal is doing.
 function chargeNote({ amount, sentAt, status }: Charge): string {
-  if (status === "COMPLETED") return `Paid $${amount}.`
-  if (status === "CANCELED") return `The $${amount} charge was canceled. No money moved.`
+  if (status === "COMPLETED") return `Paid ${amount}.`
+  if (status === "CANCELED") return `The ${amount} charge was canceled. No money moved.`
   if (status === "CANCEL_REQUESTED") return "Canceling…"
-  if (status === "IN_PROGRESS") return `Waiting for payment of $${amount} on the Terminal.`
-  return Date.now() - sentAt > PICKUP_MS ? "The Terminal hasn’t shown the charge. Check that it’s on and online." : `Sending $${amount} to the Terminal…`
+  if (status === "IN_PROGRESS") return `Waiting for payment of ${amount} on the Terminal.`
+  return Date.now() - sentAt > PICKUP_MS ? "The Terminal hasn’t shown the charge. Check that it’s on and online." : `Sending ${amount} to the Terminal…`
 }
 // Whether the Terminal answered the site's last ping, in short for the row and in full in the open panel.
 function healthNote(health: TerminalHealth, full = false): string {
@@ -38,23 +38,17 @@ const time = (iso: string) => new Date(iso).toLocaleTimeString("en-US", { hour: 
 
 // The club's Square account, which the site reads payments from, and the door's Square Terminal.
 export function SquareConnection() {
-  const [data, setData] = useState<SquareFeed | null>(null)
+  const { data, setData, error, setError } = useApi<SquareFeed>("/square", "Square could not be loaded.")
   const [busy, setBusy] = useState(false)
   const [open, setOpen] = useState(false)
-  const [error, setError] = useState("")
   const [amount, setAmount] = useState("")
   const [item, setItem] = useState("")
   const [charge, setCharge] = useState<Charge | null>(null)
+  // One key per charge, kept until Square takes it, so sending again after a lost response doesn't queue a second
+  // checkout. Square refuses a key reused for a different amount or item, so those get a new one.
+  const attempt = useRef<{ key: string; body: string } | null>(null)
   const [health, setHealth] = useState<TerminalHealth | null>(null)
   const pairing = typeof data?.terminal === "object" && data.terminal !== null
-
-  useEffect(() => {
-    const controller = new AbortController()
-    void api<SquareFeed>("/square", { signal: controller.signal }, "Square could not be loaded.").then(setData).catch((err: unknown) => {
-      if (!controller.signal.aborted) setError(errorMessage(err))
-    })
-    return () => controller.abort()
-  }, [])
 
   // The Terminal pairs when the officer enters the code on it, which the site finds out by asking Square.
   useEffect(() => {
@@ -86,11 +80,18 @@ export function SquareConnection() {
   async function sendCharge(event: React.FormEvent) {
     event.preventDefault()
     setBusy(true); setError(""); setCharge(null)
+    const body = JSON.stringify({ amount, item })
+    if (attempt.current?.body !== body) attempt.current = { key: crypto.randomUUID(), body }
     try {
-      const { id } = await api<{ id: string }>("/square/terminal/charge", { method: "POST", body: JSON.stringify({ amount, item }) })
-      setCharge({ id, amount: dollars(amount), sentAt: Date.now(), status: "PENDING" })
+      const { id } = await api<{ id: string }>("/square/terminal/charge", { method: "POST", body: JSON.stringify({ amount, item, key: attempt.current.key }) })
+      attempt.current = null
+      setCharge({ id, amount: formatDollars(Number(amount)), sentAt: Date.now(), status: "PENDING" })
     }
-    catch (err) { setError(errorMessage(err)) }
+    catch (err) {
+      // The next try is a new sale.
+      if (err instanceof ApiError && err.code === "ended") attempt.current = null
+      setError(errorMessage(err))
+    }
     finally { setBusy(false) }
   }
 
@@ -161,7 +162,7 @@ export function SquareConnection() {
                 {terminal === null && <Button disabled={busy} onClick={() => void change("/square/terminal", { method: "POST" })}>{busy ? "Getting a code…" : "Pair Terminal"}</Button>}
                 {terminal === "paired" && (charging
                   ? <Button variant="outline" disabled={charge.status === "CANCEL_REQUESTED"} onClick={() => void cancelCharge()}>Cancel charge</Button>
-                  : <Button type="submit" form="terminal-charge" disabled={busy || !Number(amount)}>{busy ? "Sending…" : Number(amount) ? `Charge $${dollars(amount)}` : "Charge"}</Button>)}
+                  : <Button type="submit" form="terminal-charge" disabled={busy || !Number(amount)}>{busy ? "Sending…" : Number(amount) ? `Charge ${formatDollars(Number(amount))}` : "Charge"}</Button>)}
                 {terminal && terminal !== "paired"
                   ? <Button variant="outline" disabled={busy} onClick={() => void change("/square/terminal", { method: "DELETE" })}>Cancel pairing</Button>
                   : <Button variant="ghost" onClick={() => setOpen(false)}>Done</Button>}

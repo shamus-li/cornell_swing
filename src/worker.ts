@@ -7,11 +7,11 @@ import { deliverRSVPs } from './events/sheets'
 export { AttendanceSync, CheckinGuard } from '../check-in/worker'
 
 export default {
-  fetch(request: Request, env: Env): Promise<Response> {
+  fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname
     return path === '/check-in' || path.startsWith('/check-in/')
-      ? checkin.fetch(request, env)
-      : events.fetch(request, env)
+      ? checkin.fetch(request, env, ctx)
+      : events.fetch(request, env, ctx)
   },
   // Every job runs on the morning schedule, and each one finishes even when another fails.
   async scheduled(controller, env) {

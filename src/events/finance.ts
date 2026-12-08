@@ -1,3 +1,5 @@
+import { academicYearStart } from './model'
+
 // Shared by the worker and /manage.
 // square is the connected Square account's business name. reader is where door card charges go first, and terminal
 // is the Square Terminal: paired, a device code an officer is entering, or none.
@@ -31,6 +33,6 @@ export type EventActivity = {
 
 // "2026–27": the club's year runs August through July.
 export function clubYear(date: string): string {
-  const start = Number(date.slice(0, 4)) - (Number(date.slice(5, 7)) < 8 ? 1 : 0)
+  const start = Number(academicYearStart(date).slice(0, 4))
   return `${start}–${String(start + 1).slice(2)}`
 }

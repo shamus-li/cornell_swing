@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react"
 
 import { Button } from "@shared/components/ui/button"
-import { eventQuery, isConnectionError, REQUEST_TIMEOUT_MS, type Attendee, type DoorTicket, type NextSteps } from "@/lib/checkin"
-import { largeButtonClass } from "@shared/lib/sizes"
+import { failureMessage, postJson, REQUEST_TIMEOUT_MS, type Attendee, type DoorTicket, type NextSteps } from "@/lib/checkin"
+import { KioskQuestion } from "@/KioskPage"
+import { formatDollars } from "@shared/lib/money"
 import { TimedButton } from "@/TimedButton"
 
-export const formatAmount = (cents: number) => cents ? `$${(cents / 100).toFixed(cents % 100 ? 2 : 0)}` : "Free"
+export const formatAmount = (cents: number) => cents ? formatDollars(cents / 100) : "Free"
 const POLL_MS = 2000
 
 type SettleMethod = "cash" | "free" | "waived"
@@ -13,20 +14,8 @@ type SettleMethod = "cash" | "free" | "waived"
 // Terminal is showing. unreachable marks a charge sent to the iPhone because the Terminal didn't answer.
 type Card = { reader: "phone"; unreachable?: boolean } | { reader: "terminal"; ahead: number; onReader: boolean; canceling: boolean }
 
-async function post(path: string, eventId: string | null, body: unknown): Promise<Response> {
-  return fetch(`/check-in/api/door/${path}${eventQuery(eventId)}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  })
-}
-
-const failure = (error: unknown) =>
-  isConnectionError(error) ? "Couldn't reach the server. Check the Wi-Fi connection and try again." : "That didn't go through. Please try again."
-
 // Shown when an event has tickets to buy. The check-in is recorded once the ticket is paid for.
-export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: { attendee: Attendee; eventId: string | null; event: string; tickets: DoorTicket[]; onPaid: (next: NextSteps | null) => void; onLeave: () => void }) {
+export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave, onCardWaiting }: { attendee: Attendee; eventId: string | null; event: string; tickets: DoorTicket[]; onPaid: (next: NextSteps | null) => void; onLeave: () => void; onCardWaiting: (waiting: boolean) => void }) {
   // With one ticket type there is nothing to pick.
   const [ticket, setTicket] = useState<DoorTicket | null>(tickets.length === 1 ? tickets[0] : null)
   const [method, setMethod] = useState<"card" | "cash" | null>(null)
@@ -41,9 +30,15 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
   // Sent with cash, free and volunteer check-ins, so retrying after a lost response can't record them twice.
   const settleId = useRef(crypto.randomUUID())
 
+  // Tells the kiosk a card charge is waiting, so it doesn't clear the screen while the attendee pays at the reader.
+  useEffect(() => {
+    onCardWaiting(method === "card")
+    return () => onCardWaiting(false)
+  }, [method, onCardWaiting])
+
   // Pings the Terminal while they choose, so the site knows whether it answers by the time they choose card.
   useEffect(() => {
-    if (ticket && !method) void post("terminal", eventId, {}).catch(console.error)
+    if (ticket && !method) void postJson("door/terminal", {}, eventId).catch(console.error)
   }, [ticket, method, eventId])
 
   useEffect(() => {
@@ -75,7 +70,7 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
     setMessage("")
     setFailed(false)
     try {
-      const response = await post("charges", eventId, { ...attendee, ticketId: chosen.id })
+      const response = await postJson("door/charges", { ...attendee, ticketId: chosen.id }, eventId)
       if (response.status === 409) return onPaid(((await response.json()) as { next?: NextSteps }).next ?? null)
       if (!response.ok) throw new Error(`Charge failed with ${response.status}`)
       const charge = (await response.json()) as { id: string; reader: "phone" | "terminal"; unreachable?: boolean }
@@ -85,7 +80,7 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
       setMethod("card")
     } catch (error) {
       console.error(error)
-      setMessage(failure(error))
+      setMessage(failureMessage(error))
     }
     setBusy(false)
   }
@@ -108,12 +103,12 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
     setBusy(true)
     setMessage("")
     try {
-      const response = await post("settle", eventId, { ...attendee, id: settleId.current, method: settleMethod, ticketId })
+      const response = await postJson("door/settle", { ...attendee, id: settleId.current, method: settleMethod, ticketId }, eventId)
       if (!response.ok && response.status !== 409) throw new Error(`Settle failed with ${response.status}`)
       return onPaid(((await response.json()) as { next?: NextSteps }).next ?? null)
     } catch (error) {
       console.error(error)
-      setMessage(failure(error))
+      setMessage(failureMessage(error))
     }
     setBusy(false)
   }
@@ -124,15 +119,12 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
     else void settle("free", chosen.id)
   }
 
-  const main = "mx-auto flex min-h-svh w-full max-w-[620px] flex-col justify-center gap-6 px-5 py-12"
-  const heading = "text-[length:var(--title-font-size)] leading-tight font-bold"
   const alert = message && <p className="text-destructive text-base" role="alert">{message}</p>
-  const volunteer = <Button variant="ghost" className={largeButtonClass} disabled={busy} onClick={() => void settle("waived")}>I'm volunteering</Button>
+  const volunteer = <Button variant="ghost" size="lg" disabled={busy} onClick={() => void settle("waived")}>I'm volunteering</Button>
 
   if (!ticket) {
     return (
-      <main className={main}>
-        <div><p className="text-base text-muted-foreground">{event}</p><h1 className={heading}>Choose your ticket</h1></div>
+      <KioskQuestion eyebrow={event} title="Choose your ticket">
         <div className="flex flex-col gap-3">
           {tickets.map((option) => (
             <button key={option.id} type="button" disabled={busy} className="flex min-h-16 items-center justify-between gap-4 rounded-lg border bg-background px-4 py-3 text-left text-lg transition-colors hover:bg-muted disabled:opacity-50" onClick={() => choose(option)}>
@@ -143,7 +135,7 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
           {volunteer}
         </div>
         {alert}
-      </main>
+      </KioskQuestion>
     )
   }
 
@@ -151,80 +143,68 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
 
   if (method === "card" && card?.reader === "terminal") {
     return (
-      <main className={main}>
-        <div>
-          <h1 className={heading} role="status">
-            {card.canceling ? "Canceling…"
-              : card.onReader ? "Waiting for payment"
-              : card.ahead ? "Waiting for reader"
-              : "Connecting to reader…"}
-          </h1>
-          {/* Keeps its line when empty so the button doesn't move. */}
-          <p className="mt-2 text-lg text-muted-foreground">{!card.canceling && !card.onReader && card.ahead > 0 ? `${card.ahead === 1 ? "1 person" : `${card.ahead} people`} ahead` : "\u00a0"}</p>
-        </div>
-        <Button variant="outline" className={largeButtonClass} disabled={card.canceling} onClick={() => void backFromCard()}>Pay another way</Button>
-      </main>
+      <KioskQuestion
+        role="status"
+        title={card.canceling ? "Canceling…"
+          : card.onReader ? "Waiting for payment"
+          : card.ahead ? "Waiting for reader"
+          : "Connecting to reader…"}
+        // Keeps its line when empty so the button doesn't move.
+        detail={!card.canceling && !card.onReader && card.ahead > 0 ? `${card.ahead === 1 ? "1 person" : `${card.ahead} people`} ahead` : "\u00a0"}
+      >
+        <Button variant="outline" size="lg" disabled={card.canceling} onClick={() => void backFromCard()}>Pay another way</Button>
+      </KioskQuestion>
     )
   }
 
   if (method === "card") {
     return (
-      <main className={main}>
-        <div>
-          <h1 className={heading}>Almost there, {attendee.name.split(/\s+/)[0]}!</h1>
-          <p className="mt-2 text-lg text-muted-foreground">{card?.reader === "phone" && card.unreachable ? "The card reader isn’t responding. " : ""}Please complete payment on the phone.</p>
-        </div>
+      <KioskQuestion
+        title={`Almost there, ${attendee.name.split(/\s+/)[0]}!`}
+        detail={`${card?.reader === "phone" && card.unreachable ? "The card reader isn't responding. " : ""}Pay on the volunteer's phone.`}
+      >
         <div className="flex flex-col gap-3">
-          <Button variant="outline" className={largeButtonClass} onClick={() => void backFromCard()}>Pay another way</Button>
+          <Button variant="outline" size="lg" onClick={() => void backFromCard()}>Pay another way</Button>
           <TimedButton onClick={onLeave}>Check in another person</TimedButton>
         </div>
-      </main>
+      </KioskQuestion>
     )
   }
 
   if (method === "cash") {
     return (
-      <main className={main}>
-        <div>
-          <p className="text-base text-muted-foreground">{price}</p>
-          <h1 className={heading}>Pay with cash</h1>
-        </div>
+      <KioskQuestion eyebrow={price} title="Pay with cash">
         <div className="flex flex-col gap-3">
-          <Button className={largeButtonClass} disabled={busy} onClick={() => void settle("cash", ticket.id)}>I've paid</Button>
-          <Button variant="outline" className={largeButtonClass} disabled={busy} onClick={() => setMethod(null)}>Back</Button>
+          <Button size="lg" disabled={busy} onClick={() => void settle("cash", ticket.id)}>I've paid</Button>
+          <Button variant="outline" size="lg" disabled={busy} onClick={() => setMethod(null)}>Back</Button>
         </div>
         {alert}
-      </main>
+      </KioskQuestion>
     )
   }
 
   if (failed) {
     return (
-      <main className={main}>
-        <div role="alert">
-          <p className="text-base text-muted-foreground">{price}</p>
-          <h1 className={heading}>Payment not completed</h1>
-        </div>
+      <KioskQuestion role="alert" eyebrow={price} title="Payment not completed">
         <div className="flex flex-col gap-3">
-          <Button className={largeButtonClass} disabled={busy} onClick={() => void payOnPhone(ticket)}>Try again</Button>
-          <Button variant="outline" className={largeButtonClass} disabled={busy} onClick={() => setFailed(false)}>Pay another way</Button>
+          <Button size="lg" disabled={busy} onClick={() => void payOnPhone(ticket)}>Try again</Button>
+          <Button variant="outline" size="lg" disabled={busy} onClick={() => setFailed(false)}>Pay another way</Button>
         </div>
         {alert}
-      </main>
+      </KioskQuestion>
     )
   }
 
   return (
-    <main className={main}>
-      <div><p className="text-base text-muted-foreground">{price}</p><h1 className={heading}>Choose a payment method</h1></div>
+    <KioskQuestion eyebrow={price} title="Choose a payment method">
       <div className="flex flex-col gap-3">
-        <Button className={largeButtonClass} disabled={busy} onClick={() => void payOnPhone(ticket)}>Card or phone</Button>
-        <Button variant="outline" className={largeButtonClass} disabled={busy} onClick={() => setMethod("cash")}>Cash</Button>
+        <Button size="lg" disabled={busy} onClick={() => void payOnPhone(ticket)}>Card or phone</Button>
+        <Button variant="outline" size="lg" disabled={busy} onClick={() => setMethod("cash")}>Cash</Button>
         {tickets.length > 1
-          ? <Button variant="ghost" className={largeButtonClass} disabled={busy} onClick={() => { settleId.current = crypto.randomUUID(); setTicket(null) }}>Choose a different ticket</Button>
+          ? <Button variant="ghost" size="lg" disabled={busy} onClick={() => { settleId.current = crypto.randomUUID(); setTicket(null) }}>Choose a different ticket</Button>
           : volunteer}
       </div>
       {alert}
-    </main>
+    </KioskQuestion>
   )
 }

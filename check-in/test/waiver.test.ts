@@ -1,10 +1,12 @@
 import { env } from "cloudflare:workers"
+import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test"
 import { exportPKCS8, generateKeyPair } from "jose"
 import { HttpResponse, http } from "msw"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { checkWaiverForm, handleApiRequest } from "../worker"
 import { withoutEmoji } from "../worker/waiver"
+import { callApi } from "./api"
 import { resetEventsDb } from "./events-db"
 import { FakeSheets } from "./fakes"
 import { network } from "./network"
@@ -39,6 +41,8 @@ function useCampusGroups() {
   )
   return submissions
 }
+
+const streamed = (text: string) => new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(text)); controller.close() } })
 
 function waiverRequest(init?: RequestInit): Request {
   return new Request("https://example.com/check-in/api/waiver", init)
@@ -84,7 +88,7 @@ describe("participant waiver", () => {
     const today = new Intl.DateTimeFormat("en-CA", { timeZone: env.TIME_ZONE }).format(new Date())
     await env.EVENTS_DB.prepare("INSERT INTO events (id, kind, title, date, updatedAt) VALUES ('e1', 'special', 'Fall Formal', ?, '')").bind(today).run()
 
-    const response = await handleApiRequest(waiverRequest({
+    const response = await callApi(waiverRequest({
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(SIGNER),
@@ -106,11 +110,50 @@ describe("participant waiver", () => {
     })
   })
 
+  it("confirms the signed waiver before it's logged on the Sheet", async () => {
+    useCampusGroups()
+    const sheets = new FakeSheets()
+    let release!: () => void
+    const released = new Promise<void>((resolve) => { release = resolve })
+    network.use(...sheets.handlers(), http.post("https://oauth2.googleapis.com/token", async () => {
+      await released
+      return HttpResponse.json({ access_token: "test-access-token" })
+    }))
+    // A key of its own, so no cached Google token skips the held reply.
+    const { privateKey } = await generateKeyPair("RS256", { extractable: true })
+    const ctx = createExecutionContext()
+    const response = await handleApiRequest(waiverRequest({
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(SIGNER),
+    }), { ...env, GOOGLE_PRIVATE_KEY: await exportPKCS8(privateKey) }, ctx)
+    expect(response.status).toBe(201)
+    expect(sheets.waivers).toEqual([])
+    release()
+    await waitOnExecutionContext(ctx)
+    expect(sheets.waivers).toHaveLength(1)
+  })
+
+  it("confirms the signed waiver when logging it on the Sheet fails", async () => {
+    useCampusGroups()
+    network.use(http.post("https://oauth2.googleapis.com/token", () => HttpResponse.json({}, { status: 500 })))
+    const log = vi.spyOn(console, "error").mockImplementation(() => {})
+    const { privateKey } = await generateKeyPair("RS256", { extractable: true })
+    const response = await callApi(waiverRequest({
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(SIGNER),
+    }), { ...env, GOOGLE_PRIVATE_KEY: await exportPKCS8(privateKey) })
+    expect(response.status).toBe(201)
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("waiver log append failed"))
+    log.mockRestore()
+  })
+
   it("requires the signer's own name as the signature, and skips the waiver and emails once a day when the form's fields change", async () => {
     useCampusGroups()
     const send = vi.fn(async () => ({ messageId: "message" }))
     const alertEnv = { ...env, ALERT_EMAIL: { send } } as unknown as Env
-    const post = (body: unknown) => handleApiRequest(waiverRequest({
+    const post = (body: unknown) => callApi(waiverRequest({
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -128,6 +171,11 @@ describe("participant waiver", () => {
     expect(await changed.json()).toEqual({ formChanged: true })
     expect(await (await handleApiRequest(waiverRequest(), alertEnv)).json()).toEqual({ formChanged: true })
     expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it("refuses an oversized waiver sent in chunks", async () => {
+    const response = await handleApiRequest(waiverRequest({ method: "POST", headers: { "Content-Type": "application/json" }, body: streamed(JSON.stringify({ ...SIGNER, signature: "a".repeat(8192) })) }), env)
+    expect(response.status).toBe(413)
   })
 
   it("emails the officer set in /manage each morning only while the form is missing a field", async () => {
@@ -158,7 +206,7 @@ describe("participant waiver", () => {
     network.use(http.get("https://cornell.campusgroups.com/RMI/survey", () => new HttpResponse(null, { status: 502 })))
 
     const loaded = await handleApiRequest(waiverRequest(), env)
-    const signed = await handleApiRequest(waiverRequest({
+    const signed = await callApi(waiverRequest({
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(SIGNER),

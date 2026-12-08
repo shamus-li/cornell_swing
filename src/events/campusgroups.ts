@@ -1,3 +1,5 @@
+import { academicYearStart, todayInNewYork } from './model'
+
 // The CampusGroups member export, stored for the check-in kiosk. The check-in worker reads this key and shape.
 export const campusGroupsKey = 'campusgroups:v1'
 export type CampusGroupsPerson = { member: boolean; generalRisk: boolean }
@@ -6,9 +8,7 @@ export type CampusGroupsSummary = { uploadedAt: string | null; count: number | n
 
 // Academic years run August through July in Ithaca, so on 2026-10-06 the waiver tag is "AY 26/27 - General Risk".
 export function generalRiskTag(now = new Date()): string {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: 'numeric' }).formatToParts(now)
-  const year = Number(parts.find(part => part.type === 'year')!.value)
-  const start = Number(parts.find(part => part.type === 'month')!.value) >= 8 ? year : year - 1
+  const start = Number(academicYearStart(todayInNewYork(now)).slice(0, 4))
   const short = (value: number) => String(value % 100).padStart(2, '0')
   return `AY ${short(start)}/${short(start + 1)} - General Risk`
 }

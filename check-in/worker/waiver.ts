@@ -1,8 +1,9 @@
 import { decodeHTML, decodeHTMLAttribute } from "entities"
+import ky from "ky"
 
 import type { WaiverBlock } from "../src/lib/checkin"
 import type { CheckinEvent } from "./events"
-import { isRecord } from "./util"
+import { isRecord } from "../../src/lib/is-record"
 
 // Cornell's non-Cornell participant waiver on CampusGroups. CampusGroups doesn't allow embedding its
 // pages, so the kiosk shows the waiver text and this module submits the form the way a browser would.
@@ -41,10 +42,14 @@ function cookieHeader(cookies: Map<string, string>): string {
 
 export const WAIVER_FORM_URL = SURVEY_URL
 
+// Requests go out once, and reading the form gives up after 10 s. Statuses are checked here, since a saved
+// submission answers with a redirect.
+const campusGroups = ky.create({ redirect: "manual", retry: 0, throwHttpErrors: false })
+
 // Throws WaiverFormChanged when the fields this module fills in are gone.
 export async function loadWaiverForm(): Promise<WaiverForm> {
   const cookies = new Map<string, string>()
-  const response = await fetch(SURVEY_URL, { redirect: "manual" })
+  const response = await campusGroups(SURVEY_URL)
   if (!response.ok) throw new Error(`Waiver form request failed with ${response.status}`)
   storeCookies(cookies, response)
   const html = await response.text()
@@ -168,7 +173,7 @@ export async function submitWaiver(
   const form = await loadWaiverForm()
   const headers = () => ({ Cookie: cookieHeader(form.cookies), Referer: SURVEY_URL, Origin: CAMPUSGROUPS_ORIGIN })
 
-  const check = await fetch(`${CAMPUSGROUPS_ORIGIN}${form.endpoint}`, { headers: headers(), redirect: "manual" })
+  const check = await campusGroups(`${CAMPUSGROUPS_ORIGIN}${form.endpoint}`, { headers: headers() })
   storeCookies(form.cookies, check)
   const status: unknown = JSON.parse(await check.text())
   if (!check.ok || !isRecord(status) || status.canSubmit !== true) {
@@ -186,11 +191,11 @@ export async function submitWaiver(
     [FIELDS.host]: SWING_SYNDICATE_GROUP_ID,
     [FIELDS.signature]: signer.signature,
   })
-  const response = await fetch(`${CAMPUSGROUPS_ORIGIN}/survey`, {
-    method: "POST",
+  // A submission that took long may still have been saved, so it gets no time limit.
+  const response = await campusGroups.post(`${CAMPUSGROUPS_ORIGIN}/survey`, {
     headers: { ...headers(), "Content-Type": "application/x-www-form-urlencoded" },
     body,
-    redirect: "manual",
+    timeout: false,
   })
   // A saved submission redirects to CampusGroups' confirmation page, which names the response in
   // type_uid2; anything else means it wasn't saved.

@@ -9,7 +9,7 @@ import type { CardReader } from "../../src/events/finance"
 export type DoorStatus = "pending" | "card" | "cash" | "free" | "waived" | "canceled"
 export type DoorCharge = { id: string; eventId: string; sessionDate: string; email: string; memberId: string | null; attendee: string; ticketName: string; amount: number; days: number; status: DoorStatus; paymentId: string | null; tappedAt: string | null; createdAt: string; reader: CardReader; checkoutKey: string | null; checkoutId: string | null; orderId: string | null; sentAt: string | null; cancelAsked: "laptop" | "fallback" | null }
 
-const SETTLED = "('card', 'cash', 'free', 'waived')"
+export const SETTLED = "('card', 'cash', 'free', 'waived')"
 // Whether charge c is for this person, given SQL parameters holding their Member ID and email. People can share an
 // email, so it only links a first-timer, who has no Member ID, to a charge they bought as a first-timer. Checking in
 // gives that charge their new Member ID, which links it once they come back as a member.
@@ -75,10 +75,12 @@ export async function saleName(env: Env, charge: DoorCharge): Promise<string> {
 }
 
 // The charge a Square payment is for. Its order says so when the site made the order or heard Square's return. If the
-// return never came, it's the latest charge of the same amount someone tapped in the ten minutes before.
+// return never came, it's the latest charge of the same amount someone tapped in the ten minutes before. A charge a
+// volunteer canceled after the tap comes last, so a card that went through anyway raises an alert without taking
+// the payment from someone still waiting.
 export async function chargeForPayment(env: Env, orderId: string | undefined, amount: number, paidAt: number): Promise<DoorCharge | null> {
   const ordered = orderId ? await env.EVENTS_DB.prepare("SELECT * FROM door_charges WHERE orderId = ?").bind(orderId).first<DoorCharge>() : null
-  return ordered ?? env.EVENTS_DB.prepare("SELECT * FROM door_charges WHERE reader = 'phone' AND amount = ?1 AND tappedAt BETWEEN ?2 AND ?3 AND (status = 'pending' OR (status = 'card' AND paymentId IS NULL AND orderId IS NULL)) ORDER BY tappedAt DESC LIMIT 1")
+  return ordered ?? env.EVENTS_DB.prepare("SELECT * FROM door_charges WHERE reader = 'phone' AND amount = ?1 AND tappedAt BETWEEN ?2 AND ?3 AND (status IN ('pending', 'canceled') OR (status = 'card' AND paymentId IS NULL AND orderId IS NULL)) ORDER BY status = 'canceled', tappedAt DESC LIMIT 1")
     .bind(amount, new Date(paidAt - 10 * 60_000).toISOString(), new Date(paidAt).toISOString()).first<DoorCharge>()
 }
 
@@ -111,29 +113,37 @@ export async function settleCardCharge(env: Env, charge: DoorCharge, paymentId: 
   ])
 }
 
+export const UNSENT_CASH = "unsent:"
+
+// A ticket paid in cash, free or for a volunteer: the charge, the days it covers and, for cash, a payment for the
+// Balance Sheet waiting under an unsent ID until Square has it. Nothing is recorded when `held`, a condition on ?2
+// (the event), ?3 (the first day), ?4 (the email) and ?11 (the Member ID), finds a ticket the person already holds.
+export function recordTicket(env: Env, id: string, eventId: string, dates: string[], attendee: Attendee, ticket: Pick<DoorTicket, "name" | "amount" | "days">, status: "cash" | "free" | "waived", at: string, held: string): D1PreparedStatement[] {
+  return [
+    env.EVENTS_DB.prepare(`INSERT OR IGNORE INTO door_charges (id, eventId, sessionDate, email, memberId, attendee, ticketName, amount, days, status, createdAt, settledAt) SELECT ?1, ?2, ?3, ?4, ?11, ?5, ?6, ?7, ?8, ?9, ?10, ?10 WHERE NOT EXISTS (${held})`)
+      .bind(id, eventId, dates[0], attendee.email, JSON.stringify(attendee), ticket.name, ticket.amount, ticket.days, status, at, attendee.memberId),
+    ...dates.map((date) => env.EVENTS_DB.prepare("INSERT OR IGNORE INTO door_ticket_days (chargeId, date) SELECT id, ? FROM door_charges WHERE id = ?").bind(date, id)),
+    ...(status === "cash"
+      ? [env.EVENTS_DB.prepare("INSERT OR IGNORE INTO square_payments (id, paidAt, amount, fee, cash, note, eventId) SELECT ?, ?, amount, 0, 1, ?, ? FROM door_charges WHERE id = ? AND paymentId IS NULL").bind(`${UNSENT_CASH}${id}`, at, `Door cash: ${ticket.name}`, eventId, id)]
+      : []),
+  ]
+}
+
 // Cash, a free ticket or a volunteer, confirmed on a laptop. The laptop picks the ID, so retrying after a lost
 // response changes nothing, and any card charge still waiting is canceled. If another laptop already settled
-// this person for this day, nothing is recorded, even when both ask at once, and this returns false. Cash goes
-// on the Balance Sheet with the event's Square payments, and waits under an unsent ID until Square has it too.
-export const UNSENT_CASH = "unsent:"
+// this person for this day, nothing is recorded, even when both ask at once, and this returns false.
 export async function settleAtDoor(env: Env, id: string, session: EventSession, attendee: Attendee, ticket: Pick<DoorTicket, "name" | "amount" | "days">, status: "cash" | "free" | "waived", timestamp: number): Promise<boolean> {
-  const now = new Date(timestamp).toISOString()
   await env.EVENTS_DB.batch([
-    env.EVENTS_DB.prepare(`INSERT OR IGNORE INTO door_charges (id, eventId, sessionDate, email, memberId, attendee, ticketName, amount, days, status, createdAt, settledAt) SELECT ?1, ?2, ?3, ?4, ?11, ?5, ?6, ?7, ?8, ?9, ?10, ?10 WHERE NOT EXISTS (SELECT 1 FROM door_charges c JOIN door_ticket_days d ON d.chargeId = c.id WHERE c.eventId = ?2 AND ${forPerson("?11", "?4")} AND d.date = ?3 AND c.status IN ${SETTLED})`)
-      .bind(id, session.id, session.sessionDate, attendee.email, JSON.stringify(attendee), ticket.name, ticket.amount, ticket.days, status, now, attendee.memberId),
+    ...recordTicket(env, id, session.id, [session.sessionDate], attendee, ticket, status, new Date(timestamp).toISOString(), `SELECT 1 FROM door_charges c JOIN door_ticket_days d ON d.chargeId = c.id WHERE c.eventId = ?2 AND ${forPerson("?11", "?4")} AND d.date = ?3 AND c.status IN ${SETTLED}`),
     env.EVENTS_DB.prepare(`UPDATE door_charges AS c SET status = 'canceled' WHERE eventId = ?1 AND ${forPerson("?2", "?3")} AND status = 'pending' AND EXISTS (SELECT 1 FROM door_charges WHERE id = ?4)`).bind(session.id, attendee.memberId, attendee.email, id),
-    env.EVENTS_DB.prepare("INSERT OR IGNORE INTO door_ticket_days (chargeId, date) SELECT id, ? FROM door_charges WHERE id = ?").bind(session.sessionDate, id),
-    ...(status === "cash"
-      ? [env.EVENTS_DB.prepare("INSERT OR IGNORE INTO square_payments (id, paidAt, amount, fee, cash, note, eventId) SELECT ?, ?, amount, 0, 1, ?, ? FROM door_charges WHERE id = ? AND paymentId IS NULL").bind(`${UNSENT_CASH}${id}`, now, `Door cash: ${ticket.name}`, session.id, id)]
-      : []),
   ])
   if (!await findCharge(env, id)) return false
   await checkInFor(env, id, session.sessionDate, attendee, session.id, timestamp)
   return true
 }
 
-// How long someone stays on the iPhone's list.
-const QUEUE_MS = 30 * 60_000
+// How long a card charge waits in line, on the Terminal or the iPhone's list.
+export const QUEUE_MS = 30 * 60_000
 
 export async function queuedCharges(env: Env): Promise<DoorCharge[]> {
   return (await env.EVENTS_DB.prepare("SELECT * FROM door_charges WHERE status = 'pending' AND reader = 'phone' AND createdAt > ? ORDER BY createdAt")

@@ -1,15 +1,15 @@
-import { Fragment, useEffect, useRef, useState, type FormEvent } from "react"
-import { ClockIcon, MapPinIcon, TicketIcon, XIcon } from "lucide-react"
+import { Fragment, useState, type FormEvent } from "react"
+import { ClockIcon, MapPinIcon, TicketIcon } from "lucide-react"
 import { Input } from "../../components/ui/input"
 import { FloatingField, floatingInputClass } from "../../components/ui/floating-field"
 import { Button } from "../../components/ui/button"
 import { ToggleChoice, ToggleGroupItem } from "../../components/ui/toggle-group"
-import { largeButtonClass } from "../../lib/sizes"
-import { formatEventDayRange, formatEventLocation, formatEventDate, formatEventPrices, isUpcoming, formatEventTime, hasEventDetails, scheduleTitle, todayInNewYork, type EventRecord } from "../../events/model"
+import { formatEventDayRange, formatEventLocation, formatEventDate, formatEventPrices, isUpcoming, formatEventTime, hasEventDetails, scheduleTitle, type EventRecord } from "../../events/model"
 import { EventLocation } from "../../events/EventLocation"
 import { LessonTimes } from "../../events/LessonTimes"
 import { Markdown } from "../../events/Markdown"
 import { DateTile } from "../../events/DateTile"
+import { SiteDialog } from "./SiteDialog"
 
 // `unavailable` is set when the server could not read the events, so the page says so instead of "no events".
 export type EventSnapshot = { events: EventRecord[]; today: string; unavailable?: boolean }
@@ -30,22 +30,10 @@ export function CalendarLinks({ event, scope = "page" }: { event: EventRecord; s
 }
 
 export function RsvpDialog({ event, onClose }: { event: EventRecord; onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null)
   const [state, setState] = useState<"idle" | "saving" | "done">("idle")
   const [error, setError] = useState("")
   const [name, setName] = useState("")
   const [email, setEmail] = useState("")
-  useEffect(() => {
-    const element = dialog.current!
-    // React removes the dialog before the browser can return focus, so focus goes back to the RSVP button by hand.
-    const opener = document.activeElement as HTMLElement | null
-    element.showModal()
-    // showModal focuses the first control, the close button; start on the name field instead.
-    element.querySelector<HTMLInputElement>('input[name="name"]')!.focus()
-    const previous = document.body.style.overflow
-    document.body.style.overflow = "hidden"
-    return () => { element.close(); document.body.style.overflow = previous; opener?.focus() }
-  }, [])
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const body = JSON.stringify({ name, email })
@@ -69,10 +57,7 @@ export function RsvpDialog({ event, onClose }: { event: EventRecord; onClose: ()
       return
     }
   }
-  return <dialog ref={dialog} className="event-dialog" aria-labelledby="rsvp-title" onCancel={onClose} onClick={e => { if (e.target === dialog.current) onClose() }}>
-    {/* The padding lives on this wrapper so only clicks on the backdrop reach the dialog itself. */}
-    <div className="event-dialog-body">
-    <Button type="button" variant="ghost" size="icon" className="dialog-close" aria-label="Close RSVP" onClick={onClose}><XIcon /></Button>
+  return <SiteDialog labelledBy="rsvp-title" closeLabel="Close RSVP" onClose={onClose}>
     <p className="event-eyebrow">{event.moreDays?.length ? formatEventDayRange(event) : <>{formatEventDate(event.date, { weekday: "long", month: "long", day: "numeric" })} · {formatEventTime(event)}</>}</p>
     <h2 id="rsvp-title">{state === "done" ? "See you on the dance floor!" : event.title}</h2>
     {state === "done" ? <div className="event-actions"><CalendarLinks event={event} scope="rsvp" />{/* The form, and the button that had focus, are replaced on success, so focus moves to Done. */}<Button type="button" autoFocus onClick={onClose}>Done</Button></div> : <>
@@ -81,11 +66,10 @@ export function RsvpDialog({ event, onClose }: { event: EventRecord; onClose: ()
         <FloatingField id="rsvp-name" label="Name" filled={!!name}><Input id="rsvp-name" name="name" className={floatingInputClass} autoComplete="name" required maxLength={120} value={name} onChange={e => setName(e.target.value)} /></FloatingField>
         <FloatingField id="rsvp-email" label="Email" filled={!!email}><Input id="rsvp-email" name="email" type="email" className={floatingInputClass} autoComplete="email" required maxLength={254} value={email} onChange={e => setEmail(e.target.value)} /></FloatingField>
         {error && <p role="alert" className="event-error">{error}</p>}
-        <Button type="submit" className={`mt-1 ${largeButtonClass}`} disabled={state === "saving"}>{state === "saving" ? "Saving…" : "RSVP"}</Button>
+        <Button type="submit" size="lg" className="mt-1" disabled={state === "saving"}>{state === "saving" ? "Saving…" : "RSVP"}</Button>
       </form>
     </>}
-    </div>
-  </dialog>
+  </SiteDialog>
 }
 
 const nextLesson = ({ events, today }: EventSnapshot) => events.find(event => event.kind === "normal" && event.date >= today)
@@ -112,7 +96,7 @@ export function NextEvent({ events, today }: EventSnapshot) {
   </div>
 }
 
-// Luma-style switch between upcoming and past events, shown once any event has passed.
+// Switch between upcoming and past events, shown once any event has passed.
 function PastToggle({ showPast, onChange, label }: { showPast: boolean; onChange: (showPast: boolean) => void; label: string }) {
   return <ToggleChoice variant="segmented" aria-label={label} value={showPast ? "past" : "upcoming"} onValueChange={choice => onChange(choice === "past")}>
     <ToggleGroupItem value="upcoming">Upcoming</ToggleGroupItem>
@@ -170,20 +154,4 @@ export function EventSections(snapshot: EventSnapshot) {
     </section>}
     {selected && <RsvpDialog event={selected} onClose={() => setSelected(null)} />}
   </>
-}
-
-export function useEvents(initial?: EventSnapshot) {
-  const [snapshot, setSnapshot] = useState<EventSnapshot>(initial ?? { events: [], today: todayInNewYork() })
-  const [error, setError] = useState("")
-  useEffect(() => {
-    if (initial) return
-    const controller = new AbortController()
-    fetch("/api/events", { signal: controller.signal }).then(async response => {
-      if (!response.ok) throw new Error("Events could not be loaded. Please refresh to try again.")
-      const data = await response.json() as { events: EventRecord[] }
-      setSnapshot({ events: data.events, today: todayInNewYork() })
-    }).catch((err: unknown) => { if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "Events could not be loaded.") })
-    return () => controller.abort()
-  }, [initial])
-  return { snapshot, error }
 }

@@ -20,7 +20,6 @@ import {
   type CheckinRow,
   appendWaiver,
   dateKeyForSheetTimestamp,
-  dateKeyInTimeZone,
   getGoogleAccessToken,
   readCheckins,
   readWaivers,
@@ -28,6 +27,9 @@ import {
   timestampForSheet,
   updateCheckinRow,
 } from "./google"
+import { googleAccessToken } from "./google-token"
+import { dateKeyInTimeZone } from "../../src/lib/dates"
+import { logError } from "../../src/events/logging"
 import { sendAlert } from "../../src/events/alert-email"
 import { MEMBER_ID_PATTERN } from "./member-id"
 import { matchMember, MemberConflict } from "./member-match"
@@ -45,23 +47,22 @@ import {
   syncEventAttendance,
   syncMemberAttendance,
 } from "./notion"
-import { ATTENDANCE_SYNC_STATE_KEY, ATTENDANCE_SYNC_STATE_VERSION } from "./sync-state"
-import { isRecord } from "./util"
+import { isRecord } from "../../src/lib/is-record"
 import { loadWaiverForm, readWaiver, submitWaiver, WAIVER_FORM_URL, WaiverFormChanged, waiverEventName } from "./waiver"
 import { generalRiskTag } from "../../src/events/campusgroups"
 import { sendUnsentCash, syncPayments } from "../../src/events/square"
 import { advanceTerminal, cancelOnTerminal, placeInLine, readerForCharges, terminalHealth } from "../../src/events/terminal"
 import { campusGroupsKey, type CampusGroupsData } from "../../src/events/campusgroups"
+import { readLimitedText } from "../../src/lib/request-body"
+import { json } from "../../src/lib/http"
+import { Hono, type Context } from "hono"
 
 export { CheckinGuard } from "./checkin-guard"
 
-const MEMBER_SEARCH_PATH = "/check-in/api/members"
-const CHECKIN_PATH = "/check-in/api/checkins"
-const CHECKIN_STATUS_PATH = "/check-in/api/checkins/status"
-const WAIVER_PATH = "/check-in/api/waiver"
-const EVENTS_PATH = "/check-in/api/events"
-const DOOR_PATH = "/check-in/api/door/"
 type AccessTokenProvider = (env: Env) => Promise<string>
+
+export const ATTENDANCE_SYNC_STATE_KEY = "attendance-sync:v1"
+export const ATTENDANCE_SYNC_STATE_VERSION = 3
 
 // Includes the row's event, which for rows without an Event ID depends on the events in /manage.
 function checkinFingerprint(row: CheckinRow, eventId: string): string {
@@ -85,13 +86,6 @@ async function writeAttendanceSyncState(env: Env, fingerprints: Set<string>): Pr
     ATTENDANCE_SYNC_STATE_KEY,
     JSON.stringify({ version: ATTENDANCE_SYNC_STATE_VERSION, fingerprints: [...fingerprints] }),
   )
-}
-
-function json(data: unknown, status = 200): Response {
-  return Response.json(data, {
-    status,
-    headers: { "Cache-Control": "no-store" },
-  })
 }
 
 function errorMessage(error: unknown): string {
@@ -121,13 +115,20 @@ function validateAttendee(value: unknown, fromKiosk = false): Attendee | null {
   return { memberId, name, email, affiliation: value.affiliation, phone }
 }
 
-async function handleMemberSearch(request: Request, env: Env): Promise<Response> {
-  let payload: unknown
+// Reads a kiosk's JSON body, or returns the error response. `what` names the data in the error, like "Check-in data".
+async function readKioskJson(request: Request, what: string): Promise<unknown> {
+  const text = await readLimitedText(request, 4096)
+  if (text === null) return json({ message: `${what} is too large` }, 413)
   try {
-    payload = await request.json()
+    return JSON.parse(text)
   } catch {
-    return json({ message: "Invalid search data" }, 400)
+    return json({ message: `Invalid ${what.toLowerCase()}` }, 400)
   }
+}
+
+async function handleMemberSearch(request: Request, env: Env): Promise<Response> {
+  const payload = await readKioskJson(request, "Search data")
+  if (payload instanceof Response) return payload
   if (!isRecord(payload) || typeof payload.q !== "string") {
     return json({ message: "Invalid search data" }, 400)
   }
@@ -146,23 +147,24 @@ async function handleMemberSearch(request: Request, env: Env): Promise<Response>
   return json({ members: await searchCachedMembers(env, query) })
 }
 
-// Reads a kiosk check-in and links it to an existing member record, or returns the error response.
-async function readCheckinAttendee(request: Request, env: Env): Promise<Attendee | Response> {
-  const contentLength = Number.parseInt(request.headers.get("Content-Length") ?? "0", 10)
-  if (Number.isFinite(contentLength) && contentLength > 4096) {
-    return json({ message: "Check-in data is too large" }, 413)
-  }
+// The event a check-in at this moment belongs to, and the moment in Sheet form. The kiosk names the event in
+// the URL when the day has several to choose from.
+async function eventNow(request: Request, env: Env, timestamp: number): Promise<{ event: EventSession; sheetTimestamp: number } | Response> {
+  const sheetTimestamp = timestampForSheet(timestamp, env.TIME_ZONE)
+  const chosen = new URL(request.url).searchParams.get("event")
+  if (!chosen) return { event: await eventAtSheetTimestamp(env, sheetTimestamp), sheetTimestamp }
+  const event = (await eventChoices(env, sheetTimestamp)).find(({ id }) => id === chosen)
+  return event ? { event, sheetTimestamp } : json({ message: "That event isn't available anymore. Choose another event." }, 400)
+}
 
-  let payload: unknown
-  try {
-    payload = await request.json()
-  } catch {
-    return json({ message: "Invalid check-in data" }, 400)
-  }
+// Reads a kiosk check-in, given its body from readKioskJson, and links it to an existing member record. Returns the
+// attendee with the event they're checking into and that night's guard, or the error response.
+async function checkinContext(request: Request, env: Env, payload: unknown, timestamp: number) {
+  if (payload instanceof Response) return payload
   const attendee = validateAttendee(payload, true)
   if (!attendee) return json({ message: "Enter a valid name, email, phone number, and affiliation" }, 400)
 
-  const members = await cachedMembers(env)
+  const [members, now] = await Promise.all([cachedMembers(env), eventNow(request, env, timestamp)])
   // A Member ID only comes from picking a name in the dropdown, so it must still be on the roster.
   if (attendee.memberId && !members.some((member) => member.id === attendee.memberId)) {
     return json(
@@ -176,43 +178,39 @@ async function readCheckinAttendee(request: Request, env: Env): Promise<Attendee
     if (error instanceof MemberConflict) return json({ message: error.message }, 400)
     throw error
   }
-  return attendee
-}
-
-// The event a check-in at this moment belongs to, and the moment in Sheet form. The kiosk names the event in
-// the URL when the day has several to choose from.
-async function eventNow(request: Request, env: Env, timestamp: number): Promise<{ event: EventSession; sheetTimestamp: number } | Response> {
-  const sheetTimestamp = timestampForSheet(timestamp, env.TIME_ZONE)
-  const chosen = new URL(request.url).searchParams.get("event")
-  if (!chosen) return { event: await eventAtSheetTimestamp(env, sheetTimestamp), sheetTimestamp }
-  const event = (await eventChoices(env, sheetTimestamp)).find(({ id }) => id === chosen)
-  return event ? { event, sheetTimestamp } : json({ message: "That event isn't available anymore. Choose another event." }, 400)
-}
-
-export async function handleCheckin(request: Request, env: Env, timestamp = Date.now()): Promise<Response> {
-  const attendee = await readCheckinAttendee(request, env)
-  if (attendee instanceof Response) return attendee
-
-  const now = await eventNow(request, env, timestamp)
   if (now instanceof Response) return now
-  const { event, sheetTimestamp } = now
-  const guard = env.CHECKIN_GUARD.getByName(event.sessionDate)
-  if (!await guard.isCheckedIn(attendee, event.id)) {
+  return { attendee, ...now, guard: env.CHECKIN_GUARD.getByName(now.event.sessionDate) }
+}
+
+// The kiosk's first request sends waiverFirst, so someone who still has a waiver to sign gets 428 and signs it
+// before the check-in is recorded. The request after the waiver leaves it out.
+export async function handleCheckin(request: Request, env: Env, timestamp = Date.now()): Promise<Response> {
+  const payload = await readKioskJson(request, "Check-in data")
+  const context = await checkinContext(request, env, payload, timestamp)
+  if (context instanceof Response) return context
+  const { attendee, event, sheetTimestamp, guard } = context
+  const [checkedIn, next] = await Promise.all([guard.isCheckedIn(attendee, event.id), nextSteps(env, attendee)])
+  if (!checkedIn) {
+    const waiverFirst = isRecord(payload) && payload.waiverFirst === true
+    if (waiverFirst && (next.waiver || PARTICIPANT_WAIVER_AFFILIATIONS.includes(attendee.affiliation))) return json({ message: "Sign the waiver first", next }, 428)
     const tickets = ticketsToOffer(event)
     if (tickets.length && !await useHeldTicket(env, event, attendee)) return json({ message: "Choose a ticket", event: event.title, tickets }, 402)
   }
   const memberId = await guard.checkin(attendee, event.id, sheetTimestamp)
-  const next = await nextSteps(env, attendee)
   return memberId === null
     ? json({ message: "Already checked in", next }, 409)
     : json({ message: "Checked in", next }, 201)
 }
 
+// Runs work the attendee doesn't wait for after the response is sent, logging any failure.
+const afterResponse = (c: Context, what: string, work: Promise<unknown>) =>
+  c.executionCtx.waitUntil(work.catch((error: unknown) => logError(what, error)))
+
 const firstName = (charge: DoorCharge) => (JSON.parse(charge.attendee) as Attendee).name.split(/\s+/)[0]
 const isPaid = (charge: DoorCharge) => charge.status !== "pending" && charge.status !== "canceled"
 
 async function syncSquareQuietly(env: Env): Promise<void> {
-  await syncPayments(env).catch((error: unknown) => console.error(JSON.stringify({ message: "Square sync failed", error: errorMessage(error) })))
+  await syncPayments(env).catch((error: unknown) => logError("Square sync failed", error))
 }
 
 // Several laptops and the phone all ask while someone is paying, so only one of them gets to look at Square
@@ -224,110 +222,14 @@ async function syncSquareIfStale(env: Env): Promise<void> {
   if (claimed.meta.changes) await syncSquareQuietly(env)
 }
 
-// The laptop's payment step and the iPhone's list. A card charge is settled by Square's return, or by its
-// payment showing up in Square if the return never arrives.
-async function handleDoor(request: Request, env: Env, path: string, timestamp = Date.now()): Promise<Response> {
-  if (path === "queue" && request.method === "GET") {
-    let charges = await queuedCharges(env)
-    if (charges.some(isVerifying)) {
-      await syncSquareIfStale(env)
-      charges = await queuedCharges(env)
-    }
-    return json({
-      applicationId: env.SQUARE_APPLICATION_ID,
-      justPaid: (await justPaidCharges(env)).map(firstName),
-      charges: await Promise.all(charges.map(async (charge) => ({ id: charge.id, label: (JSON.parse(charge.attendee) as Attendee).name, ticketName: charge.ticketName, amount: charge.amount, note: await saleName(env, charge), createdAt: charge.createdAt, verifying: isVerifying(charge) }))),
-    })
-  }
-  // The payment choice pings the Terminal, so it has answered by the time someone chooses card.
-  if (path === "terminal" && request.method === "POST") {
-    if (await readerForCharges(env) === "terminal") await terminalHealth(env)
-    return json({ success: true })
-  }
-  if (path === "charges" && request.method === "POST") {
-    const { ticketId } = (await request.clone().json().catch(() => ({}))) as { ticketId?: unknown }
-    const attendee = await readCheckinAttendee(request, env)
-    if (attendee instanceof Response) return attendee
-    const now = await eventNow(request, env, timestamp)
-    if (now instanceof Response) return now
-    const { event } = now
-    const ticket = findTicket(event, ticketId)
-    if (!ticket?.amount) return json({ message: "Choose a ticket" }, 400)
-    if (await env.CHECKIN_GUARD.getByName(event.sessionDate).isCheckedIn(attendee, event.id)) {
-      return json({ message: "Already checked in", next: await nextSteps(env, attendee) }, 409)
-    }
-    // A Terminal that hasn't answered its ping sends the charge straight to the iPhone.
-    const reader = await readerForCharges(env)
-    const unreachable = reader === "terminal" && (await terminalHealth(env))?.state === "not responding"
-    const charge = await openCardCharge(env, event, attendee, ticket, unreachable ? "phone" : reader)
-    if (charge.reader === "terminal") await advanceTerminal(env)
-    return json({ id: charge.id, amount: charge.amount, reader: charge.reader, ...(unreachable && { unreachable }) }, 201)
-  }
-  if (path === "settle" && request.method === "POST") {
-    const { id, method, ticketId } = (await request.clone().json().catch(() => ({}))) as { id?: unknown; method?: unknown; ticketId?: unknown }
-    if (typeof id !== "string" || !id) return json({ message: "Invalid payment" }, 400)
-    if (method !== "cash" && method !== "free" && method !== "waived") return json({ message: "Choose how to pay" }, 400)
-    const attendee = await readCheckinAttendee(request, env)
-    if (attendee instanceof Response) return attendee
-    const now = await eventNow(request, env, timestamp)
-    if (now instanceof Response) return now
-    const { event } = now
-    const ticket = method === "waived" ? volunteerTicket(event) : findTicket(event, ticketId)
-    if (!ticket || (method === "cash") !== ticket.amount > 0) return json({ message: "Choose a ticket" }, 400)
-    // Another laptop already checked them in, unless this is a retry of the same payment.
-    if (!await findCharge(env, id) && await env.CHECKIN_GUARD.getByName(event.sessionDate).isCheckedIn(attendee, event.id)) {
-      return json({ message: "Already checked in", next: await nextSteps(env, attendee) }, 409)
-    }
-    const recorded = await settleAtDoor(env, id, event, attendee, ticket, method, timestamp)
-    if (method === "cash") await sendUnsentCash(env)
-    return json({ message: recorded ? "Checked in" : "Already checked in", next: await nextSteps(env, attendee) }, recorded ? 201 : 409)
-  }
-  const match = path.match(/^charges\/([^/]+)(?:\/(tap|return))?$/)
-  const charge = match && await findCharge(env, match[1])
-  if (!charge) return json({ message: "Not found" }, 404)
-  // Going to Square locks the name on the iPhone until Square answers, so a lost return can't charge twice by accident.
-  if (match[2] === "tap" && request.method === "POST") {
-    await env.EVENTS_DB.prepare("UPDATE door_charges SET tappedAt = ? WHERE id = ? AND status = 'pending'").bind(new Date(timestamp).toISOString(), charge.id).run()
-    return json({ success: true })
-  }
-  if (match[2] === "return" && request.method === "POST") {
-    const { ok, orderId } = (await request.json()) as { ok?: boolean; orderId?: unknown }
-    // Square's sale ID is its order's ID, which the payment sync matches the payment by.
-    if (ok && typeof orderId === "string" && orderId.length <= 100) await env.EVENTS_DB.prepare("UPDATE door_charges SET orderId = ? WHERE id = ? AND paymentId IS NULL").bind(orderId, charge.id).run()
-    if (!ok) await env.EVENTS_DB.prepare("UPDATE door_charges SET tappedAt = NULL WHERE id = ? AND status = 'pending'").bind(charge.id).run()
-    else if (charge.status === "pending") await settleCardCharge(env, charge, null, timestamp)
-    const current = (await findCharge(env, charge.id))!
-    return json({ status: isPaid(current) ? "paid" : "pending", name: firstName(current) })
-  }
-  // The laptop asks too, because the phone's page stops while Square's app is open. Its asking also moves the
-  // Terminal's line along.
-  if (request.method === "GET") {
-    if (charge.reader === "terminal" && charge.status === "pending") await advanceTerminal(env)
-    else if (isVerifying(charge)) await syncSquareIfStale(env)
-    const current = (await findCharge(env, charge.id))!
-    if (isPaid(current)) return json({ status: "paid", next: await nextSteps(env, JSON.parse(current.attendee) as Attendee) })
-    if (current.status === "canceled") return json({ status: "canceled", reader: current.reader })
-    if (current.reader === "phone") return json({ status: "pending", reader: "phone" })
-    return json({ status: current.cancelAsked === "laptop" ? "canceling" : "pending", reader: "terminal", ...await placeInLine(env, current) })
-  }
-  // A charge the Terminal is showing is canceled once the Terminal lets it go, which the laptop waits for.
-  if (request.method === "DELETE") {
-    if (charge.checkoutKey) await cancelOnTerminal(env, charge.id)
-    else await cancelCharge(env, charge.id)
-    return json({ success: true })
-  }
-  return json({ message: "Method not allowed" }, 405)
-}
-
-// Whether the attendee already checked into tonight's event and what they still need to do, asked before the waivers.
+// Whether the attendee already checked into tonight's event and what they still need to do. Kiosks still running a page
+// from before check-ins took waiverFirst ask this before the waivers.
 export async function handleCheckinStatus(request: Request, env: Env, timestamp = Date.now()): Promise<Response> {
-  const attendee = await readCheckinAttendee(request, env)
-  if (attendee instanceof Response) return attendee
-  const now = await eventNow(request, env, timestamp)
-  if (now instanceof Response) return now
-  const { event } = now
-  const guard = env.CHECKIN_GUARD.getByName(event.sessionDate)
-  return json({ checkedIn: await guard.isCheckedIn(attendee, event.id), next: await nextSteps(env, attendee) })
+  const context = await checkinContext(request, env, await readKioskJson(request, "Check-in data"), timestamp)
+  if (context instanceof Response) return context
+  const { attendee, event, guard } = context
+  const [checkedIn, next] = await Promise.all([guard.isCheckedIn(attendee, event.id), nextSteps(env, attendee)])
+  return json({ checkedIn, next })
 }
 
 // What the attendee still needs to do, from the latest CampusGroups member upload.
@@ -344,18 +246,14 @@ async function handleEvents(env: Env, timestamp = Date.now()): Promise<Response>
   return json({ events: sessions.map(({ id, title, time }) => ({ id, title, time })) })
 }
 
-async function handleWaiver(request: Request, env: Env): Promise<Response> {
+async function handleWaiver(request: Request, env: Env, waitUntil: (work: Promise<unknown>) => void): Promise<Response> {
   if (request.method === "GET") {
     const now = await eventNow(request, env, Date.now())
     return now instanceof Response ? now : json(await readWaiver(now.event))
   }
   if (request.method !== "POST") return json({ message: "Method not allowed" }, 405)
-  let payload: unknown
-  try {
-    payload = await request.json()
-  } catch {
-    return json({ message: "Invalid waiver data" }, 400)
-  }
+  const payload = await readKioskJson(request, "Waiver data")
+  if (payload instanceof Response) return payload
   const name = isRecord(payload) && typeof payload.name === "string" ? normalizeName(payload.name) : ""
   const email = isRecord(payload) && typeof payload.email === "string" ? payload.email.trim().toLowerCase() : ""
   const phone = isRecord(payload) && typeof payload.phone === "string" ? normalizePhone(payload.phone) : ""
@@ -372,12 +270,12 @@ async function handleWaiver(request: Request, env: Env): Promise<Response> {
   const { event } = now
   const eventName = waiverEventName(event)
   const responseId = await submitWaiver({ name, phone, signature }, eventName)
-  // CampusGroups holds the signed waiver, so a failed log entry shouldn't make the attendee sign again.
-  try {
-    await appendWaiver(env, await getGoogleAccessToken(env), { name, email, phone, eventName, responseId, eventId: event.id }, timestamp)
-  } catch (error) {
-    console.error(JSON.stringify({ message: "waiver log append failed", email, error: errorMessage(error) }))
-  }
+  // CampusGroups holds the signed waiver, so the attendee doesn't wait for the log entry, and a failed one is only logged.
+  waitUntil(
+    googleAccessToken(env)
+      .then((token) => appendWaiver(env, token, { name, email, phone, eventName, responseId, eventId: event.id }, timestamp))
+      .catch((error: unknown) => console.error(JSON.stringify({ message: "waiver log append failed", email, error: errorMessage(error) }))),
+  )
   return json({ message: "Waiver signed" }, 201)
 }
 
@@ -623,16 +521,23 @@ export async function runNightlySync(
   getAccessToken: AccessTokenProvider = getGoogleAccessToken,
 ): Promise<{ synced: number; failed: number }> {
   const accessToken = await getAccessToken(env)
-  return env.ATTENDANCE_SYNC.getByName("nightly").run(accessToken)
+  const outcome = await env.ATTENDANCE_SYNC.getByName("nightly").run(accessToken)
+  if ("error" in outcome) throw new Error(outcome.error)
+  return outcome
 }
 
-export class AttendanceSync extends DurableObject<Env> {
-  private running: Promise<{ synced: number; failed: number }> | null = null
+// A failed run comes back as its error message, because the runtime logs any error thrown across RPC as uncaught.
+type SyncOutcome = { synced: number; failed: number } | { error: string }
 
-  async run(accessToken: string): Promise<{ synced: number; failed: number }> {
-    this.running ??= performNightlySync(this.env, accessToken, this.ctx.storage).finally(() => {
-      this.running = null
-    })
+export class AttendanceSync extends DurableObject<Env> {
+  private running: Promise<SyncOutcome> | null = null
+
+  async run(accessToken: string): Promise<SyncOutcome> {
+    this.running ??= performNightlySync(this.env, accessToken, this.ctx.storage)
+      .catch((error: unknown) => ({ error: errorMessage(error) }))
+      .finally(() => {
+        this.running = null
+      })
     return this.running
   }
 }
@@ -669,53 +574,136 @@ async function performNightlySync(
   return result
 }
 
-export async function handleApiRequest(request: Request, env: Env): Promise<Response> {
-  const pathname = new URL(request.url).pathname
-
+// The kiosk's API. Paths are matched as sent, without decoding.
+const api = new Hono<{ Bindings: Env }>({ getPath: (request) => new URL(request.url).pathname }).basePath("/check-in/api")
+const notAllowed = () => json({ message: "Method not allowed" }, 405)
+api.post("/members", (c) => handleMemberSearch(c.req.raw, c.env))
+api.post("/checkins", (c) => handleCheckin(c.req.raw, c.env))
+api.post("/checkins/status", (c) => handleCheckinStatus(c.req.raw, c.env))
+api.get("/events", (c) => handleEvents(c.env))
+api.on("ALL", ["/members", "/checkins", "/checkins/status", "/events"], notAllowed)
+api.all("/waiver", async (c) => {
   try {
-    if (pathname === MEMBER_SEARCH_PATH) {
-      if (request.method !== "POST") return json({ message: "Method not allowed" }, 405)
-      return await handleMemberSearch(request, env)
-    }
-    if (pathname === CHECKIN_PATH) {
-      if (request.method !== "POST") return json({ message: "Method not allowed" }, 405)
-      return await handleCheckin(request, env)
-    }
-    if (pathname === CHECKIN_STATUS_PATH) {
-      if (request.method !== "POST") return json({ message: "Method not allowed" }, 405)
-      return await handleCheckinStatus(request, env)
-    }
-    if (pathname === EVENTS_PATH) {
-      if (request.method !== "GET") return json({ message: "Method not allowed" }, 405)
-      return await handleEvents(env)
-    }
-    if (pathname.startsWith(DOOR_PATH)) return await handleDoor(request, env, pathname.slice(DOOR_PATH.length))
-    if (pathname === WAIVER_PATH) {
-      try {
-        return await handleWaiver(request, env)
-      } catch (error) {
-        if (error instanceof WaiverFormChanged) {
-          // The kiosk skips the waiver without telling the attendee; an officer gets the email.
-          await alertWaiverFormChanged(env, error)
-          return json({ formChanged: true }, 503)
-        }
-        // CampusGroups is down or refused the submission, so the kiosk has the attendee sign on their phone.
-        console.error(JSON.stringify({ message: "waiver request failed", error: errorMessage(error) }))
-        return json({ unavailable: true }, 503)
-      }
-    }
-    return json({ message: "Not found" }, 404)
+    return await handleWaiver(c.req.raw, c.env, (work) => c.executionCtx.waitUntil(work))
   } catch (error) {
-    console.error(
-      JSON.stringify({
-        message: "request failed",
-        path: pathname,
-        error: errorMessage(error),
-      }),
-    )
-    const message = pathname === MEMBER_SEARCH_PATH ? "Member search unavailable" : "Check-in failed"
-    return json({ message }, 503)
+    if (error instanceof WaiverFormChanged) {
+      // The kiosk skips the waiver without telling the attendee; an officer gets the email.
+      await alertWaiverFormChanged(c.env, error)
+      return json({ formChanged: true }, 503)
+    }
+    // CampusGroups is down or refused the submission, so the kiosk has the attendee sign on their phone.
+    logError("waiver request failed", error)
+    return json({ unavailable: true }, 503)
   }
+})
+
+// The laptop's payment step and the iPhone's list. A card charge is settled by Square's return, or by its
+// payment showing up in Square if the return never arrives.
+api.get("/door/queue", async (c) => {
+  const { env } = c
+  let charges = await queuedCharges(env)
+  if (charges.some(isVerifying)) {
+    await syncSquareIfStale(env)
+    charges = await queuedCharges(env)
+  }
+  const [justPaid, rows] = await Promise.all([
+    justPaidCharges(env),
+    Promise.all(charges.map(async (charge) => ({ id: charge.id, label: (JSON.parse(charge.attendee) as Attendee).name, ticketName: charge.ticketName, amount: charge.amount, note: await saleName(env, charge), createdAt: charge.createdAt, verifying: isVerifying(charge) }))),
+  ])
+  return json({ applicationId: env.SQUARE_APPLICATION_ID, justPaid: justPaid.map(firstName), charges: rows })
+})
+// The payment choice pings the Terminal, so it has answered by the time someone chooses card.
+api.post("/door/terminal", async (c) => {
+  if (await readerForCharges(c.env) === "terminal") await terminalHealth(c.env)
+  return json({ success: true })
+})
+api.post("/door/charges", async (c) => {
+  const { env } = c, request = c.req.raw
+  const payload = await readKioskJson(request, "Check-in data")
+  const { ticketId } = (isRecord(payload) ? payload : {}) as { ticketId?: unknown }
+  const context = await checkinContext(request, env, payload, Date.now())
+  if (context instanceof Response) return context
+  const { attendee, event, guard } = context
+  const ticket = findTicket(event, ticketId)
+  if (!ticket?.amount) return json({ message: "Choose a ticket" }, 400)
+  const [checkedIn, reader] = await Promise.all([guard.isCheckedIn(attendee, event.id), readerForCharges(env)])
+  if (checkedIn) return json({ message: "Already checked in", next: await nextSteps(env, attendee) }, 409)
+  // A Terminal that hasn't answered its ping sends the charge straight to the iPhone.
+  const unreachable = reader === "terminal" && (await terminalHealth(env))?.state === "not responding"
+  const charge = await openCardCharge(env, event, attendee, ticket, unreachable ? "phone" : reader)
+  // The laptop's polling moves the line along too, so a failure here is only logged.
+  if (charge.reader === "terminal") afterResponse(c, "Square Terminal check failed", advanceTerminal(env))
+  return json({ id: charge.id, amount: charge.amount, reader: charge.reader, ...(unreachable && { unreachable }) }, 201)
+})
+api.post("/door/settle", async (c) => {
+  const { env } = c, request = c.req.raw, timestamp = Date.now()
+  const payload = await readKioskJson(request, "Check-in data")
+  const { id, method, ticketId } = (isRecord(payload) ? payload : {}) as { id?: unknown; method?: unknown; ticketId?: unknown }
+  if (typeof id !== "string" || !id) return json({ message: "Invalid payment" }, 400)
+  if (method !== "cash" && method !== "free" && method !== "waived") return json({ message: "Choose how to pay" }, 400)
+  const context = await checkinContext(request, env, payload, timestamp)
+  if (context instanceof Response) return context
+  const { attendee, event, guard } = context
+  const ticket = method === "waived" ? volunteerTicket(event) : findTicket(event, ticketId)
+  if (!ticket || (method === "cash") !== ticket.amount > 0) return json({ message: "Choose a ticket" }, 400)
+  // Another laptop already checked them in, unless this is a retry of the same payment.
+  const [retry, checkedIn, next] = await Promise.all([findCharge(env, id), guard.isCheckedIn(attendee, event.id), nextSteps(env, attendee)])
+  if (!retry && checkedIn) return json({ message: "Already checked in", next }, 409)
+  const recorded = await settleAtDoor(env, id, event, attendee, ticket, method, timestamp)
+  // Cash Square doesn't take now stays queued for the next sync.
+  if (method === "cash") afterResponse(c, "Door cash not sent to Square", sendUnsentCash(env))
+  return json({ message: recorded ? "Checked in" : "Already checked in", next }, recorded ? 201 : 409)
+})
+const doorCharge = async (c: Context<{ Bindings: Env }>) => {
+  const { env } = c, method = c.req.method, action = c.req.param("action"), timestamp = Date.now()
+  const charge = await findCharge(env, c.req.param("id")!)
+  if (!charge) return json({ message: "Not found" }, 404)
+  // Going to Square locks the name on the iPhone until Square answers, so a lost return can't charge twice by accident.
+  if (action === "tap" && method === "POST") {
+    await env.EVENTS_DB.prepare("UPDATE door_charges SET tappedAt = ? WHERE id = ? AND status = 'pending'").bind(new Date(timestamp).toISOString(), charge.id).run()
+    return json({ success: true })
+  }
+  if (action === "return" && method === "POST") {
+    const payload = await readKioskJson(c.req.raw, "Payment data")
+    if (payload instanceof Response) return payload
+    const { ok, orderId } = (isRecord(payload) ? payload : {}) as { ok?: boolean; orderId?: unknown }
+    // Square's sale ID is its order's ID, which the payment sync matches the payment by.
+    if (ok && typeof orderId === "string" && orderId.length <= 100) await env.EVENTS_DB.prepare("UPDATE door_charges SET orderId = ? WHERE id = ? AND paymentId IS NULL").bind(orderId, charge.id).run()
+    if (!ok) await env.EVENTS_DB.prepare("UPDATE door_charges SET tappedAt = NULL WHERE id = ? AND status IN ('pending', 'canceled')").bind(charge.id).run()
+    else if (charge.status === "pending") await settleCardCharge(env, charge, null, timestamp)
+    const current = (await findCharge(env, charge.id))!
+    return json({ status: isPaid(current) ? "paid" : "pending", name: firstName(current) })
+  }
+  // The laptop asks too, because the phone's page stops while Square's app is open. Its asking also moves the
+  // Terminal's line along.
+  if (method === "GET") {
+    if (charge.reader === "terminal" && charge.status === "pending") await advanceTerminal(env)
+    else if (isVerifying(charge)) await syncSquareIfStale(env)
+    const current = (await findCharge(env, charge.id))!
+    if (isPaid(current)) return json({ status: "paid", next: await nextSteps(env, JSON.parse(current.attendee) as Attendee) })
+    if (current.status === "canceled") return json({ status: "canceled", reader: current.reader })
+    if (current.reader === "phone") return json({ status: "pending", reader: "phone" })
+    return json({ status: current.cancelAsked === "laptop" ? "canceling" : "pending", reader: "terminal", ...await placeInLine(env, current) })
+  }
+  // A charge the Terminal is showing is canceled once the Terminal lets it go, which the laptop waits for.
+  if (method === "DELETE") {
+    if (charge.checkoutKey) await cancelOnTerminal(env, charge.id)
+    else await cancelCharge(env, charge.id)
+    return json({ success: true })
+  }
+  return notAllowed()
+}
+api.all("/door/charges/:id", doorCharge)
+api.all("/door/charges/:id/:action{tap|return}", doorCharge)
+api.notFound(() => json({ message: "Not found" }, 404))
+api.onError((error, c) => {
+  const path = new URL(c.req.url).pathname
+  console.error(JSON.stringify({ message: "request failed", path, error: errorMessage(error) }))
+  return json({ message: path === "/check-in/api/members" ? "Member search unavailable" : "Check-in failed" }, 503)
+})
+
+export async function handleApiRequest(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+  return api.fetch(request, env, ctx)
 }
 
 // Checked each morning so a changed form is caught before the next event.
@@ -731,21 +719,21 @@ export async function checkWaiverForm(env: Env): Promise<void> {
 // Emails an officer, at most once a day, when the CampusGroups waiver form no longer has the fields
 // the kiosk fills in. The kiosk skips the waiver until waiver.ts is updated to match.
 async function alertWaiverFormChanged(env: Env, error: WaiverFormChanged): Promise<void> {
-  console.error(JSON.stringify({ message: "waiver form check failed", error: error.message }))
+  logError("waiver form check failed", error)
   const key = `waiver-form-alert:${dateKeyInTimeZone(Date.now(), env.TIME_ZONE)}`
   if (await env.MEMBER_CACHE.get(key)) return
   await sendAlert(env, "The CampusGroups waiver form changed", [
     "The check-in kiosk can't fill in the non-Cornell participant waiver anymore, so it skips the waiver for community members and alumni.",
     `Form: ${WAIVER_FORM_URL}`,
-    "Update the field names in check-in/worker/waiver.ts to match the form.",
+    "Ask whoever looks after the club website to update the kiosk to match the new form.",
   ])
   await env.MEMBER_CACHE.put(key, "sent", { expirationTtl: 2 * 24 * 60 * 60 })
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     return new URL(request.url).pathname.startsWith("/check-in/api/")
-      ? handleApiRequest(request, env)
+      ? handleApiRequest(request, env, ctx)
       : env.ASSETS.fetch(request)
   },
 
@@ -754,9 +742,7 @@ export default {
       const result = await runNightlySync(env)
       console.log(JSON.stringify({ message: "nightly attendance sync complete", ...result }))
     } catch (error) {
-      console.error(
-        JSON.stringify({ message: "nightly attendance sync failed", error: errorMessage(error) }),
-      )
+      logError("nightly attendance sync failed", error)
       throw error
     }
   },

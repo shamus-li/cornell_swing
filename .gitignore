@@ -15,12 +15,10 @@ favicon-concepts-*/
 
 # Browser, dependency, test, and build artifacts
 output/
+outputs/
 node_modules/
-playwright-report/
-test-results/
-coverage/
 dist/
 dist-ssr/
-build/
 *.local
 *.log
+*.tsbuildinfo

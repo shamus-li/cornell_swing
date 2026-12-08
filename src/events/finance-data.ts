@@ -1,4 +1,7 @@
-import { createCachedGoogleAccessTokenProvider, getGoogleAccessToken, readCheckins } from '../../check-in/worker/google'
+import { readCheckins, sheets } from '../../check-in/worker/google'
+import { googleAccessToken } from '../../check-in/worker/google-token'
+import { SETTLED } from '../../check-in/worker/door'
+import { dateKeyInTimeZone, fromSheetSerial } from '../lib/dates'
 import type { CampusGroupsRow, DoorTicketSold, EventActivity, FinanceEvent, FinanceOverview, Transaction } from './finance'
 import { appendLedgerRows, fiscalYear, linkLedgerRow } from './ledger'
 import { todayInNewYork } from './model'
@@ -14,16 +17,14 @@ type EventRow = { id: string; title: string; date: string }
 type SheetRow = { index: number; date: string; amount: number; account: string; description: string; siteRow: boolean; eventId: string }
 
 const DAY_MS = 86_400_000
-const accessToken = createCachedGoogleAccessTokenProvider(getGoogleAccessToken)
 // How far apart CampusGroups and the sheet can date the same transaction.
 const MATCH_DAYS = 14
 const MAX_SPLIT_LINES = 4
-const SHEET_EPOCH_MS = Date.UTC(1899, 11, 30)
 const round = (amount: number) => Math.round(amount * 100) / 100
 const cornellAccount = (source: string) => /^GPSA/i.test(source.trim()) ? 'GPSA' : /^Outside/i.test(source.trim()) ? 'Outside Funding' : null
 
 function sheetDate(value: unknown): string {
-  if (typeof value === 'number') return new Date(SHEET_EPOCH_MS + value * DAY_MS).toISOString().slice(0, 10)
+  if (typeof value === 'number') return new Date(fromSheetSerial(value)).toISOString().slice(0, 10)
   return usDate(String(value ?? ''))
 }
 
@@ -100,7 +101,7 @@ export function buildTransactions(rows: SheetRow[], payments: Payment[], stored:
     }
   })
   const fromSquare = payments.filter(payment => payment.amount).map((payment): Transaction => ({
-    id: payment.id, date: new Date(payment.paidAt).toLocaleDateString('en-CA', { timeZone: 'America/New_York' }), description: payment.note || (payment.cash ? 'Cash sale' : 'Card sale'), account: payment.cash ? 'Cash' : 'Square', eventId: payment.eventId, eventName: payment.title, amount: payment.amount / 100, fee: payment.fee / 100, status: null,
+    id: payment.id, date: dateKeyInTimeZone(Date.parse(payment.paidAt), 'America/New_York'), description: payment.note || (payment.cash ? 'Cash sale' : 'Card sale'), account: payment.cash ? 'Cash' : 'Square', eventId: payment.eventId, eventName: payment.title, amount: payment.amount / 100, fee: payment.fee / 100, status: null,
   }))
   const fromExport = unpaired.map((row): Transaction => ({ id: `campusgroups-${row.index}`, date: row.date, description: row.item, account: row.account, eventId: null, eventName: null, amount: row.amount, fee: 0, status: 'only-campusgroups' }))
   return [...fromSheet, ...fromSquare, ...fromExport].sort((a, b) => b.date.localeCompare(a.date))
@@ -141,12 +142,8 @@ function readBalanceSheet(env: Env, fresh: boolean) {
 }
 
 async function fetchBalanceSheet(env: Env, tabs: string[]): Promise<unknown[][][]> {
-  const url = new URL(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(env.FINANCE_SPREADSHEET_ID)}/values:batchGet`)
-  url.searchParams.set('valueRenderOption', 'UNFORMATTED_VALUE')
-  for (const tab of tabs) url.searchParams.append('ranges', tab)
-  const response = await fetch(url, { headers: { Authorization: `Bearer ${await accessToken(env)}` } })
-  if (!response.ok) throw new Error(`Balance Sheet read failed with ${response.status}`)
-  return ((await response.json()) as { valueRanges: { values?: unknown[][] }[] }).valueRanges.map(range => range.values ?? [])
+  const { valueRanges } = await sheets(env.FINANCE_SPREADSHEET_ID, await googleAccessToken(env)).batchGet(tabs, { valueRenderOption: 'UNFORMATTED_VALUE' })
+  return valueRanges.map(range => range.values ?? [])
 }
 
 const readPayments = async (env: Env, where = '', ...bind: string[]) => (await env.EVENTS_DB.prepare(`SELECT p.id, p.paidAt, p.amount, p.fee, p.cash, p.note, p.eventId, e.title FROM square_payments p LEFT JOIN events e ON e.id = p.eventId ${where}`).bind(...bind).all<Payment>()).results
@@ -160,7 +157,7 @@ export async function financeOverview(env: Env, fresh = false): Promise<FinanceO
   const rows = parseSheetRows(history)
   const inYear = (date: string) => date && fiscalYear(date) === year
   const exportTotal = (account: string) => round((stored?.rows ?? []).filter(row => cornellAccount(row.source) === account && row.source.includes(`FY${second}`) && !/rejected/i.test(row.paymentStatus)).reduce((sum, row) => sum + (Number(row.amount) || 0), 0))
-  const squareSales = round(payments.filter(payment => !payment.cash && inYear(payment.paidAt.slice(0, 10))).reduce((sum, payment) => sum + payment.amount - payment.fee, 0) / 100)
+  const squareSales = round(payments.filter(payment => !payment.cash && inYear(dateKeyInTimeZone(Date.parse(payment.paidAt), env.TIME_ZONE))).reduce((sum, payment) => sum + payment.amount - payment.fee, 0) / 100)
   const filedSquare = round(rows.filter(row => row.siteRow && row.account === 'Square' && inYear(row.date)).reduce((sum, row) => sum + row.amount, 0))
   const accounts = synopsis.flatMap(row => {
     const name = String(row[0] ?? '').trim()
@@ -219,9 +216,9 @@ export async function eventActivity(env: Env, eventId: string, fresh = false): P
     readBalanceSheet(env, fresh),
     readPayments(env, 'WHERE p.eventId = ?', eventId),
     // A ticket's money follows its payment, which a refund lowers. Door cash waits under an unsent ID until Square has it.
-    env.EVENTS_DB.prepare("SELECT c.memberId, c.ticketName, c.amount, c.status, p.amount AS paid FROM door_charges c LEFT JOIN square_payments p ON p.id IN (c.paymentId, 'unsent:' || c.id) WHERE c.eventId = ? AND c.status IN ('card', 'cash', 'free', 'waived')").bind(eventId).all<{ memberId: string | null; ticketName: string; amount: number; status: DoorTicketSold['method']; paid: number | null }>(),
+    env.EVENTS_DB.prepare(`SELECT c.memberId, c.ticketName, c.amount, c.status, p.amount AS paid FROM door_charges c LEFT JOIN square_payments p ON p.id IN (c.paymentId, 'unsent:' || c.id) WHERE c.eventId = ? AND c.status IN ${SETTLED}`).bind(eventId).all<{ memberId: string | null; ticketName: string; amount: number; status: DoorTicketSold['method']; paid: number | null }>(),
     env.MEMBER_CACHE.get<StoredExport>(campusGroupsTransactionsKey, 'json'),
-    cached(env, fresh, 'finance:checkins:v2', async () => readCheckins(env, await accessToken(env))),
+    cached(env, fresh, 'finance:checkins:v2', async () => readCheckins(env, await googleAccessToken(env))),
   ])
   const tickets = new Map<string, { name: string; count: number; amount: number }>()
   for (const charge of charges.results) {
@@ -236,7 +233,7 @@ export async function eventActivity(env: Env, eventId: string, fresh = false): P
     transactions: buildTransactions(parseSheetRows(sheet[0]), payments, stored, [event]).filter(item => item.eventId === eventId),
     checkins: checkins.filter(row => row.eventId === eventId).map(row => ({
       name: row.name, email: row.email, memberId: row.memberId,
-      time: typeof row.timestamp === 'number' ? clock.format(new Date(SHEET_EPOCH_MS + row.timestamp * DAY_MS)) : '',
+      time: typeof row.timestamp === 'number' ? clock.format(new Date(fromSheetSerial(row.timestamp))) : '',
       ticket: ticketFor(charges.results.find(charge => charge.memberId === row.memberId)),
     })),
   }

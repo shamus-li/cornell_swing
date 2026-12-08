@@ -24,3 +24,8 @@ it("lists community events with their own page, group and place", () => {
   expect(html).toContain("Sat, Nov 14 – Mon, Nov 16")
   expect(html).not.toContain("7:15")
 })
+
+it("links each listed event to its own page", () => {
+  const html = renderToString(<EventsBlock events={[{ ...weekend, slug: "workshop-weekend" }]} title="Coming up" />)
+  expect(html).toContain('href="https://swingsyndicate.club/events/workshop-weekend"')
+})

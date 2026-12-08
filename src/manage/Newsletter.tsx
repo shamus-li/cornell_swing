@@ -49,7 +49,7 @@ function Block({ html, part }: { html: string; part?: Part }) {
 // Builds the weekly newsletter from published events. Organizers edit it in place and paste it into Gmail.
 export function Newsletter({ events, outside }: { events: EventRecord[]; outside: OutsideEvent[] }) {
   const today = todayInNewYork()
-  const upcoming = events.filter(event => event.published && event.date >= today)
+  const upcoming = events.filter(event => event.published && event.date && isUpcoming(event, today))
   const lessons = upcoming.filter(event => event.kind === "normal")
   const specials = upcoming.filter(event => event.kind === "special" && hasEventDetails(event))
   // The next lesson, which is this coming Monday's, until the organizer picks another.

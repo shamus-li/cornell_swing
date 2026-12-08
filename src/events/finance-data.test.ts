@@ -5,7 +5,7 @@ import { buildEvents, buildTransactions, parseSheetRows } from "./finance-data"
 const sheetRow = (serial: number, amount: number | string, source: string, description: string, id = "", event = "") => ["26-27", serial, amount, source, "Y", description, "", id, event]
 const rows = parseSheetRows([
   sheetRow(46286, -400, "GPSA", "Fall 26 The Lindy Haunt: Ageless Jazz Band", "", "haunt"),
-  sheetRow(46321, -550, "GPSA", "Fall 26 Sweater Weather Swing: Aaron Ruiz & JazzLink", "", "new"),
+  sheetRow(46321, -550, "GPSA", "Fall 26 Sweater Weather Swing: Live band", "", "new"),
   sheetRow(45950, -1400, "GPSA", "Fall 25 Sweater Weather Swing: Gaby Cook Instructor Fee", "", "old"),
   sheetRow(46283, 1, "Square", "Fall 26 The Lindy Haunt: Square Profits", "haunt"),
   sheetRow(46339, "", "Square", "Fall 26 Sweater Weather Swing: Square Profits", "new"),
@@ -25,7 +25,7 @@ it("explains a gap with CampusGroups row by row", () => {
   const list = buildTransactions(rows, [], exportRows, events)
   const status = (description: string) => list.find(item => item.description === description)?.status
   expect(status("Ageless Jazz Band")).toBe("in-campusgroups")
-  expect(status("Aaron Ruiz & JazzLink")).toBe("after-export")
+  expect(status("Live band")).toBe("after-export")
   expect(status("Gaby Cook Instructor Fee")).toBe("not-in-campusgroups")
   expect(status("Instructor with transport")).toBe("only-campusgroups")
   expect(status("Band")).toBeUndefined()

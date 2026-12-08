@@ -1,7 +1,7 @@
 import { isAffiliation, type Member } from "../src/lib/checkin"
 import { searchMembers, type CheckinStats } from "../src/lib/member-search"
 import { listMembers } from "./notion"
-import { isRecord } from "./util"
+import { isRecord } from "../../src/lib/is-record"
 
 const MEMBER_CACHE_KEY = "members:v2"
 const CHECKIN_STATS_KEY = "checkin-stats:v1"
@@ -50,8 +50,7 @@ function isCheckinStats(value: unknown): value is CheckinStats {
   )
 }
 
-// Only the nightly sync writes the stats, so rebuilding the member list never clears them. They are
-// empty until the first sync after they are introduced.
+// Only the nightly sync writes the stats, so rebuilding the member list never clears them.
 export async function storeCheckinStats(env: Env, stats: CheckinStats): Promise<void> {
   await env.MEMBER_CACHE.put(CHECKIN_STATS_KEY, JSON.stringify(stats))
 }

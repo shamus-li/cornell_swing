@@ -43,3 +43,21 @@ it('sends unknown and unpublished events to the events list', async () => {
   await add('e', 'special', 'Secret Draft', '2099-12-01', 0)
   for (const slug of ['secret-draft', 'no-such-event']) expect((await visit(slug)).headers.get('location')).toBe(`${origin}/events`)
 })
+
+it('picks another slug when a concurrent save takes the free one first', async () => {
+  await env.EVENTS_DB.prepare("INSERT INTO events (id, kind, title, date, startTime, endTime, location, published, updatedAt) VALUES ('g', 'special', 'Snowball', '2099-12-05', '18:15', '22:00', 'Willard Straight Hall', 1, '')").run()
+  let raced = false
+  // Another event claims the slug between this save's check and its insert.
+  const db = { batch: env.EVENTS_DB.batch.bind(env.EVENTS_DB), prepare: (sql: string) => {
+    const statement = env.EVENTS_DB.prepare(sql)
+    if (raced || !sql.startsWith('SELECT eventId FROM event_slugs')) return statement
+    return { bind: (slug: string) => ({ first: async () => {
+      raced = true
+      await env.EVENTS_DB.prepare("INSERT INTO event_slugs (slug, eventId) VALUES (?, 'a')").bind(slug).run()
+      return null
+    } }) }
+  } } as unknown as D1Database
+  const slug = await assignSlug(db, 'g', { kind: 'special', title: 'Snowball', date: '2099-12-05' })
+  expect(slug).toBe('snowball-2099')
+  expect(await env.EVENTS_DB.prepare("SELECT slug FROM events WHERE id = 'g'").first('slug')).toBe('snowball-2099')
+})

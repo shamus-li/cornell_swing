@@ -126,6 +126,24 @@ describe('event storage and RSVPs', () => {
     expect((await call(`/manage/api/events/${created.id}`, 'DELETE', undefined, true)).status).toBe(200)
     expect(await env.EVENTS_DB.prepare('SELECT COUNT(*) AS count FROM rsvps').first('count')).toBe(0)
   })
+  it('offers to save over an edit saved between its check and its update', async () => {
+    const created = await create()
+    const prepare = env.EVENTS_DB.prepare.bind(env.EVENTS_DB)
+    // Another save lands just before this one's update.
+    const spy = vi.spyOn(env.EVENTS_DB, 'prepare').mockImplementation(sql => {
+      const statement = prepare(sql)
+      if (!sql.startsWith('UPDATE events SET kind')) return statement
+      return { bind: (...values: unknown[]) => ({ run: async () => {
+        await prepare('UPDATE events SET updatedAt = ? WHERE id = ?').bind(new Date(Date.now() + 60_000).toISOString(), created.id).run()
+        return statement.bind(...values).run()
+      } }) } as unknown as D1PreparedStatement
+    })
+    try {
+      const response = await call(`/manage/api/events/${created.id}`, 'PUT', { ...created, description: 'Mine' }, true)
+      expect(response.status).toBe(409)
+      expect(await response.json()).toMatchObject({ code: 'stale' })
+    } finally { spy.mockRestore() }
+  })
   it('allows several events on one day', async () => {
     const first = await create()
     expect((await call('/manage/api/events', 'POST', { ...event, kind: 'normal', title: 'Lesson' }, true)).status).toBe(201)
@@ -415,6 +433,16 @@ describe('Sheets source of truth', () => {
     await deliver()
     expect(rows).toHaveLength(2)
   })
+  it('creates a special event while the sheet is busy, and finds its RSVPs on the sheet afterward', async () => {
+    const rows = [['Event','Name','Email']]
+    await connect(rows)
+    await env.EVENTS_DB.prepare('UPDATE rsvp_sheet_connection SET lockUntil = ?').bind(Date.now() + 30000).run()
+    const created = await create()
+    await env.EVENTS_DB.exec('UPDATE rsvp_sheet_connection SET lockUntil = 0')
+    rows.push([created.title,'Jane','jane@example.com'])
+    expect((await call('/manage/api/rsvp-sheet/sync','POST',undefined,true)).status).toBe(200)
+    expect(await env.EVENTS_DB.prepare('SELECT eventId FROM rsvps').first('eventId')).toBe(created.id)
+  })
   it('keeps an RSVP when the sheet rejects it, shows organizers the error, and delivers on the next run', async () => {
     const created = await create()
     const rows = [['Event','Name','Email']]
@@ -550,20 +578,20 @@ describe('alert email', () => {
   })
   it('shows whether the stored address is verified and asks Cloudflare to verify a new one', async () => {
     const created: string[] = []
+    await env.EVENTS_DB.exec("UPDATE settings SET alertEmail = 'chair@example.com'")
     network.use(
-      http.get(addresses, () => HttpResponse.json({ success: true, result: [{ email: 'wl757@cornell.edu', verified: '2026-01-01T00:00:00Z' }], result_info: { total_pages: 1 } })),
+      http.get(addresses, () => HttpResponse.json({ success: true, result: [{ email: 'chair@example.com', verified: '2026-01-01T00:00:00Z' }], result_info: { total_pages: 1 } })),
       http.post(addresses, async ({ request }) => {
         const { email } = await request.json() as { email: string }
         created.push(email)
         return HttpResponse.json({ success: true, result: { email, verified: null } })
       }),
     )
-    expect(await (await call('/manage/api/alert-email', 'GET', undefined, true)).json()).toEqual({ email: 'wl757@cornell.edu', verified: true })
+    expect(await (await call('/manage/api/alert-email', 'GET', undefined, true)).json()).toEqual({ email: 'chair@example.com', verified: true })
     const saved = await call('/manage/api/alert-email', 'PUT', { email: ' Officer@Example.com ' }, true)
     expect(await saved.json()).toEqual({ email: 'officer@example.com', verified: false })
     expect(created).toEqual(['officer@example.com'])
     expect(await env.EVENTS_DB.prepare('SELECT alertEmail FROM settings').first('alertEmail')).toBe('officer@example.com')
-    await env.EVENTS_DB.exec("UPDATE settings SET alertEmail = 'wl757@cornell.edu'")
   })
 })
 
@@ -594,7 +622,7 @@ describe('redirect manager', () => {
   const redirect = { source: '/join/', destination: 'https://forms.example.com/join', code: 302 }
 
   it('stores both slash variants for swingsyndicate.club and lists only this site', async () => {
-    const operations = fakeList([{ source_url: 'shamus.li/cv', target_url: 'https://example.com/cv' }])
+    const operations = fakeList([{ source_url: 'example.org/cv', target_url: 'https://example.com/cv' }])
     expect((await call('/redirects/api', 'POST', redirect, true)).status).toBe(200)
     expect(operations).toEqual(['add swingsyndicate.club/join swingsyndicate.club/join/'])
     expect(await (await call('/redirects/api', 'GET', undefined, true)).json()).toEqual([{ ...redirect, source: '/join' }])

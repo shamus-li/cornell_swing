@@ -1,3 +1,4 @@
+import ky from 'ky'
 import { logError } from './logging'
 
 export type PlaceResult = { label: string; address: string; url: string }
@@ -13,22 +14,18 @@ export async function handleLocationSearch(request: Request, apiKey: string): Pr
   if (query.length < 3 || query.length > 300) return Response.json({ error: "Enter a place name between 3 and 300 characters." }, { status: 400, headers })
   if (!apiKey) return Response.json({ error: "Google Places search is not configured. You can still enter a custom location." }, { status: 503, headers })
   try {
-    const response = await fetch("https://places.googleapis.com/v1/places:autocomplete", {
-      method: "POST",
+    // ky's 10 s timeout, and no retries for a POST.
+    const data = await ky.post("https://places.googleapis.com/v1/places:autocomplete", {
       headers: {
-        "Content-Type": "application/json",
         "X-Goog-Api-Key": apiKey,
         "X-Goog-FieldMask": "suggestions.placePrediction.placeId,suggestions.placePrediction.structuredFormat",
       },
-      body: JSON.stringify({
+      json: {
         input: query,
         languageCode: "en",
         locationBias: { circle: { center: { latitude: 42.447, longitude: -76.484 }, radius: 20000 } },
-      }),
-      signal: AbortSignal.timeout(10000),
-    })
-    if (!response.ok) throw new Error(`Google Places autocomplete failed with HTTP ${response.status}`)
-    const data = await response.json() as { suggestions?: { placePrediction?: PlacePrediction }[] }
+      },
+    }).json<{ suggestions?: { placePrediction?: PlacePrediction }[] }>()
     const places: PlaceResult[] = (data.suggestions || []).flatMap(({ placePrediction }) => {
       const label = placePrediction?.structuredFormat?.mainText?.text
       const placeId = placePrediction?.placeId

@@ -6,11 +6,10 @@
 @source "./src/components/ui/button.tsx";
 @source "./src/components/ui/input.tsx";
 @source "./src/components/ui/floating-field.tsx";
-@source "./src/lib/sizes.ts";
 @source "./src/site/App.tsx";
 @source "./src/site/components/Events.tsx";
 @source "./src/site/RequestEvent.tsx";
-@source "./src/components/ui/carousel.tsx";
+@source "./src/site/components/HeroCarousel.tsx";
 
 :root {
   --page: min(920px, calc(100% - 40px));
@@ -164,7 +163,7 @@ h3:not([data-slot]) {
   margin-top: 24px;
 }
 
-.hero-carousel [data-slot="carousel-item"] img {
+.hero-carousel img {
   width: 100%;
   height: auto;
   aspect-ratio: 16 / 9;
@@ -173,18 +172,8 @@ h3:not([data-slot]) {
   border-radius: var(--radius);
 }
 
-.hero-carousel [data-slot="carousel-content"] {
+.hero-carousel-viewport {
   border-radius: var(--radius);
-}
-
-/* Full-width slides without the carousel component's gutter. */
-.hero-carousel [data-slot="carousel-content"] > div {
-  margin-left: 0;
-  transform: translate3d(0, 0, 0);
-}
-
-.hero-carousel [data-slot="carousel-item"] {
-  padding-left: 0;
 }
 
 .hero-carousel-dots {
@@ -383,7 +372,7 @@ body > .site-footer {
     gap: 24px;
   }
 
-  .hero-carousel [data-slot="carousel-item"] img {
+  .hero-carousel img {
     aspect-ratio: auto;
   }
 

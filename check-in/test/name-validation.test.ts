@@ -24,9 +24,9 @@ describe("name validation", () => {
   })
 
   it("flags all-lowercase and all-uppercase names without flagging uncased scripts", () => {
-    expect(hasUnusualNameCapitalization("shamus li")).toBe(true)
-    expect(hasUnusualNameCapitalization("SHAMUS LI")).toBe(true)
-    expect(hasUnusualNameCapitalization("Shamus Li")).toBe(false)
+    expect(hasUnusualNameCapitalization("sam rivera")).toBe(true)
+    expect(hasUnusualNameCapitalization("SAM RIVERA")).toBe(true)
+    expect(hasUnusualNameCapitalization("Sam Rivera")).toBe(false)
     expect(hasUnusualNameCapitalization("张伟")).toBe(false)
   })
 

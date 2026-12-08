@@ -60,6 +60,19 @@ export function isConnectionError(error: unknown): boolean {
   return error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError")
 }
 
+// Posts to the check-in API, naming the event when the day has several.
+export function postJson(path: string, body: unknown, eventId: string | null): Promise<Response> {
+  return fetch(`/check-in/api/${path}${eventQuery(eventId)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  })
+}
+
+export const failureMessage = (error: unknown) =>
+  isConnectionError(error) ? "Couldn't reach the server. Check the Wi-Fi connection and try again." : "That didn't go through. Please try again."
+
 // Alumni no longer have Cornell accounts, so they sign the non-Cornell participant waiver like
 // community members, before their check-in is recorded.
 export const PARTICIPANT_WAIVER_AFFILIATIONS: Affiliation[] = ["Community Member", "Alumni"]

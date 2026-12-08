@@ -1,13 +1,13 @@
-import { useEffect, useState, type ChangeEvent } from "react"
+import { useState, type ChangeEvent } from "react"
 import { Check, TriangleAlert } from "lucide-react"
-import Papa from "papaparse"
 import { Button } from "../components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui/select"
 import { Card } from "../components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table"
 import { clubYear, type FinanceEvent, type FinanceOverview as Overview } from "../events/finance"
 import { todayInNewYork } from "../events/model"
-import { api, errorMessage, loadSheetData } from "./api"
+import { api, errorMessage, useApi } from "./api"
+import { parseCsv } from "./csv"
 import { money } from "./money"
 import { Transactions } from "./Transactions"
 
@@ -32,19 +32,10 @@ function EventFigures({ events }: { events: FinanceEvent[] }) {
 
 // All of the club's money, from the Balance Sheet, with each account checked against another record and every transaction listed.
 export function FinanceOverview() {
-  const [data, setData] = useState<Overview | null>(null)
-  const [error, setError] = useState("")
+  const { data, setData, error, setError } = useApi<Overview>("/finance", "The Balance Sheet could not be read.", true)
   const [busy, setBusy] = useState(false)
   const [filing, setFiling] = useState(false)
   const [eventYear, setEventYear] = useState(() => clubYear(todayInNewYork()))
-
-  useEffect(() => {
-    const controller = new AbortController()
-    void loadSheetData<Overview>("/finance", "The Balance Sheet could not be read.", setData, controller.signal).catch((err: unknown) => {
-      if (!controller.signal.aborted) setError(errorMessage(err))
-    })
-    return () => controller.abort()
-  }, [])
 
   async function file() {
     setFiling(true); setError("")
@@ -59,9 +50,7 @@ export function FinanceOverview() {
     if (!file) return
     setBusy(true); setError("")
     try {
-      const parsed = await new Promise<Papa.ParseResult<Record<string, string>>>((complete, error) => Papa.parse<Record<string, string>>(file, { header: true, skipEmptyLines: true, complete, error }))
-      if (!columns.every(column => parsed.meta.fields?.includes(column))) throw new Error("Upload the transactions export CSV from CampusGroups.")
-      const rows = parsed.data.map(row => ({ source: row.Source ?? "", amount: row.Amount ?? "", paymentStatus: row["Payment Status"] ?? "", item: row["Item Name"] ?? "", date: row.Date ?? "" }))
+      const rows = (await parseCsv(file, columns, "Upload the transactions export CSV from CampusGroups.")).map(row => ({ source: row.Source ?? "", amount: row.Amount ?? "", paymentStatus: row["Payment Status"] ?? "", item: row["Item Name"] ?? "", date: row.Date ?? "" }))
       setData(await api<Overview>("/finance/campusgroups", { method: "PUT", body: JSON.stringify({ rows }) }, "The transactions could not be uploaded. Try again."))
     } catch (err) { setError(errorMessage(err)) }
     finally { setBusy(false); input.value = "" }

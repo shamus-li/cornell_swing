@@ -28,30 +28,35 @@ async function sessionsNear(env: Env, today: string) {
   }))
 }
 
-// The event on at this Sheet timestamp, or the one someone is arriving for or leaving: a session under way
+type Session = Awaited<ReturnType<typeof sessionsNear>>[number]
+
+// The session on at this Sheet timestamp, or the one someone is arriving for or leaving: a session under way
 // comes first, then one about to start, then one just ended, with special events ahead of lessons when they tie.
 // With `nearest`, a moment outside all of those takes the day's closest session.
-export async function findSession(env: Env, timestamp: number, { nearest = false } = {}): Promise<EventSession | null> {
+function pickSession(sessions: Session[], timestamp: number, nearest: boolean): Session | undefined {
   const today = dateKeyForSheetTimestamp(timestamp)!
   // Sheet timestamps are days since 1899-12-30 in New York time, so the fraction is the time of day.
   const now = Math.floor((timestamp - Math.floor(timestamp)) * DAY_MINUTES + 1e-6)
-  const sessions = await sessionsNear(env, today)
-  type Session = (typeof sessions)[number]
   const specialFirst = (a: Session, b: Session) => Number(b.event.kind === "special") - Number(a.event.kind === "special")
   const pick = (matches: Session[], order: (a: Session, b: Session) => number) => [...matches].sort((a, b) => order(a, b) || specialFirst(a, b))[0]
-  const chosen = pick(sessions.filter(({ start, end }) => start <= now && now <= end), (a, b) => a.start - b.start)
+  return pick(sessions.filter(({ start, end }) => start <= now && now <= end), (a, b) => a.start - b.start)
     ?? pick(sessions.filter(({ start }) => start > now && start - now <= EARLY_MINUTES), (a, b) => a.start - b.start)
     ?? pick(sessions.filter(({ end }) => end < now && now - end <= LATE_MINUTES), (a, b) => b.end - a.end)
     ?? (nearest ? pick(sessions.filter(({ date }) => date === today), (a, b) => Math.max(a.start - now, now - a.end) - Math.max(b.start - now, now - b.end)) : undefined)
+}
+
+export async function findSession(env: Env, timestamp: number, { nearest = false } = {}): Promise<EventSession | null> {
+  const chosen = pickSession(await sessionsNear(env, dateKeyForSheetTimestamp(timestamp)!), timestamp, nearest)
   return chosen ? { ...chosen.event, sessionDate: chosen.date } : null
 }
 
 // What the kiosk can check people in to: every event on the same day as the session at this Sheet timestamp, earliest first.
 export async function eventChoices(env: Env, timestamp: number): Promise<(EventSession & { time: string })[]> {
-  const current = await findSession(env, timestamp, { nearest: true })
+  const sessions = await sessionsNear(env, dateKeyForSheetTimestamp(timestamp)!)
+  const current = pickSession(sessions, timestamp, true)
   if (!current) return []
-  return (await sessionsNear(env, dateKeyForSheetTimestamp(timestamp)!))
-    .filter(({ date }) => date === current.sessionDate)
+  return sessions
+    .filter(({ date }) => date === current.date)
     .sort((a, b) => a.start - b.start)
     .map(({ event, day, date }) => ({ ...event, sessionDate: date, time: formatEventTime(day) }))
 }

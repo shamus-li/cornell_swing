@@ -1,6 +1,6 @@
-import { useEffect, useState, type ChangeEvent } from "react"
-import Papa from "papaparse"
-import { api, errorMessage } from "./api"
+import { useState, type ChangeEvent } from "react"
+import { api, errorMessage, useApi } from "./api"
+import { parseCsv } from "./csv"
 import { Button } from "../components/ui/button"
 import type { CampusGroupsSummary } from "../events/campusgroups"
 
@@ -8,17 +8,8 @@ const uploadedDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "nu
 const columns = ["Email", "Member Type", "User Tags"]
 
 export function CampusGroupsUpload() {
-  const [summary, setSummary] = useState<CampusGroupsSummary | null>(null)
+  const { data: summary, setData: setSummary, error, setError } = useApi<CampusGroupsSummary>("/campusgroups", "The member list could not be loaded.")
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState("")
-
-  useEffect(() => {
-    const controller = new AbortController()
-    void api<CampusGroupsSummary>("/campusgroups", { signal: controller.signal }, "The member list could not be loaded.").then(setSummary).catch((err: unknown) => {
-      if (!controller.signal.aborted) setError(errorMessage(err))
-    })
-    return () => controller.abort()
-  }, [])
 
   async function upload(e: ChangeEvent<HTMLInputElement>) {
     const input = e.currentTarget
@@ -26,9 +17,7 @@ export function CampusGroupsUpload() {
     if (!file) return
     setBusy(true); setError("")
     try {
-      const { data, meta } = await new Promise<Papa.ParseResult<Record<string, string>>>((complete, error) => Papa.parse<Record<string, string>>(file, { header: true, skipEmptyLines: true, complete, error }))
-      if (!columns.every(column => meta.fields?.includes(column))) throw new Error("Upload the member export CSV from CampusGroups.")
-      const rows = data.map(row => ({ email: row.Email ?? "", memberType: row["Member Type"] ?? "", tags: row["User Tags"] ?? "" }))
+      const rows = (await parseCsv(file, columns, "Upload the member export CSV from CampusGroups.")).map(row => ({ email: row.Email ?? "", memberType: row["Member Type"] ?? "", tags: row["User Tags"] ?? "" }))
       setSummary(await api<CampusGroupsSummary>("/campusgroups", { method: "PUT", body: JSON.stringify({ rows }) }, "The member list could not be uploaded. Please try again."))
     } catch (err) { setError(errorMessage(err)) }
     finally { setBusy(false); input.value = "" }

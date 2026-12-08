@@ -1,14 +1,15 @@
 import { env } from "cloudflare:workers"
-import { listDurableObjectIds, runInDurableObject } from "cloudflare:test"
+import { createExecutionContext, listDurableObjectIds, runInDurableObject, waitOnExecutionContext } from "cloudflare:test"
 import { HttpResponse, http } from "msw"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { handleApiRequest, handleCheckin, handleCheckinStatus } from "../worker"
+import { callApi } from "./api"
 import { storeMemberCache } from "../worker/cache"
 import { eventChoices, findSession } from "../worker/events"
 import { dateKeyInTimeZone, timestampForSheet } from "../worker/google"
 import { syncPayments } from "../../src/events/square"
-import { terminalHealth } from "../../src/events/terminal"
+import { sendCharge, terminalHealth } from "../../src/events/terminal"
 import { resetEventsDb } from "./events-db"
 import { network } from "./network"
 
@@ -34,9 +35,10 @@ const settle = (ticketId: string | undefined, method: string, id = `settle-${++s
 const checkInOn = (timestamp: number) => handleCheckin(new Request("https://example.com/", { method: "POST", body: JSON.stringify(ada) }), env, timestamp)
 const TOMORROW = () => Date.now() + DAY
 
-const post = (path: string, body: unknown) =>
-  handleApiRequest(new Request(`https://example.com/check-in/api/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }), env)
-const get = (path: string) => handleApiRequest(new Request(`https://example.com/check-in/api/${path}`), env)
+const postRequest = (path: string, body: unknown) =>
+  new Request(`https://example.com/check-in/api/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+const post = (path: string, body: unknown) => callApi(postRequest(path, body))
+const get = (path: string) => callApi(new Request(`https://example.com/check-in/api/${path}`))
 const isCheckedIn = async (timestamp = Date.now()) =>
   ((await (await handleCheckinStatus(new Request("https://example.com/", { method: "POST", body: JSON.stringify(ada) }), env, timestamp)).json()) as { checkedIn: boolean }).checkedIn
 const queue = async () => ((await (await get("door/queue")).json()) as { charges: { id: string; label: string; ticketName: string; amount: number; verifying: boolean }[] }).charges
@@ -46,6 +48,12 @@ let payments: Record<string, unknown>[] = []
 const squarePayment = (amount = 1500, id = "square-1") =>
   ({ id, order_id: `order-${id}`, created_at: new Date().toISOString(), status: "COMPLETED", source_type: "CARD", amount_money: { amount, currency: "USD" }, processing_fee: [{ amount_money: { amount: 54, currency: "USD" } }] })
 const tap = (id: string) => post(`door/charges/${id}/tap`, {})
+// A Square reply held back until the test releases it.
+function heldReply() {
+  let release!: () => void
+  const released = new Promise<void>((resolve) => { release = resolve })
+  return { release, released }
+}
 
 beforeEach(async () => {
   await resetEventsDb()
@@ -73,6 +81,13 @@ describe("door tickets", () => {
     const response = await post("checkins", ada)
     expect(response.status).toBe(402)
     expect(await response.json()).toMatchObject({ event: "Sweater Weather Swing", tickets: [{ id: "student", amount: 1000 }, { id: "general", amount: 1500 }, { id: "weekend", amount: 2500, days: 2 }, { id: "kid", amount: 0 }] })
+    expect(await isCheckedIn()).toBe(false)
+  })
+
+  it("sends someone with a waiver to sign to it before they choose a ticket", async () => {
+    const response = await post("checkins", { ...ada, waiverFirst: true })
+    expect([response.status, await response.json()]).toEqual([428, { message: "Sign the waiver first", next: { waiver: "cornell", joinCampusGroups: true } }])
+    expect((await post("checkins", ada)).status).toBe(402)
     expect(await isCheckedIn()).toBe(false)
   })
 
@@ -223,6 +238,31 @@ describe("door tickets", () => {
     expect(await env.EVENTS_DB.prepare("SELECT status FROM door_charges").first("status")).toBe("pending")
   })
 
+  it("doesn't settle a tapped card charge with cash of the same amount", async () => {
+    const { id } = (await (await post("door/charges", general)).json()) as { id: string }
+    await tap(id)
+    // Another person's door cash, whose reply from Square was lost.
+    payments.push({ id: "cash-other", created_at: new Date().toISOString(), status: "COMPLETED", source_type: "CASH", amount_money: { amount: 1500, currency: "USD" }, reference_id: "other" })
+    await syncPayments(env)
+    expect(await isCheckedIn()).toBe(false)
+    expect(await env.EVENTS_DB.prepare("SELECT status FROM door_charges").first("status")).toBe("pending")
+  })
+
+  it("doesn't settle a tapped card charge with an officer's charge of the same amount on the Terminal", async () => {
+    network.use(
+      http.post("https://connect.squareup.com/v2/orders", () => HttpResponse.json({ order: { id: "order-manual" } })),
+      http.post("https://connect.squareup.com/v2/terminals/checkouts", () => HttpResponse.json({ checkout: { id: "checkout-manual", status: "PENDING" } })),
+    )
+    await env.EVENTS_DB.exec("UPDATE square_connection SET deviceId = 'terminal-1', locationId = 'door'")
+    await sendCharge(env, 1500, "T-shirt", "manual-key")
+    const { id } = (await (await post("door/charges", general)).json()) as { id: string }
+    await tap(id)
+    payments.push({ ...squarePayment(1500, "manual"), order_id: "order-manual" })
+    await syncPayments(env)
+    expect(await isCheckedIn()).toBe(false)
+    expect(await env.EVENTS_DB.prepare("SELECT status FROM door_charges").first("status")).toBe("pending")
+  })
+
   it("refuses a card charge for a ticket the event doesn't have", async () => {
     expect((await post("door/charges", { ...ada, ticketId: "nope" })).status).toBe(400)
     expect((await post("door/charges", { ...ada, ticketId: "kid" })).status).toBe(400)
@@ -245,15 +285,47 @@ describe("door tickets", () => {
     expect(await queue()).toMatchObject([{ id, verifying: false }])
   })
 
-  it("takes someone off the queue when they pay another way, and doesn't settle a card payment that lands afterward", async () => {
+  it("takes someone off the queue when they pay another way, and alerts about a card payment that lands afterward without settling it", async () => {
+    const send = vi.fn()
     const { id } = (await (await post("door/charges", general)).json()) as { id: string }
     await tap(id)
     await handleApiRequest(new Request(`https://example.com/check-in/api/door/charges/${id}`, { method: "DELETE" }), env)
     expect(await queue()).toEqual([])
     payments.push(squarePayment())
-    await syncPayments(env)
+    await syncPayments({ ...env, ALERT_EMAIL: { send } } as unknown as Env)
     expect(await isCheckedIn()).toBe(false)
     expect(await env.EVENTS_DB.prepare("SELECT status FROM door_charges").first("status")).toBe("canceled")
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it("sends no alert for another sale of the same amount after a canceled charge's card failed", async () => {
+    const send = vi.fn()
+    const { id } = (await (await post("door/charges", general)).json()) as { id: string }
+    await tap(id)
+    await handleApiRequest(new Request(`https://example.com/check-in/api/door/charges/${id}`, { method: "DELETE" }), env)
+    await post(`door/charges/${id}/return`, { ok: false })
+    payments.push(squarePayment())
+    await syncPayments({ ...env, ALERT_EMAIL: { send } } as unknown as Env)
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it("gives a card payment to a waiting charge ahead of a canceled one of the same amount", async () => {
+    for (const canceledOffset of [-60_000, 60_000]) {
+      await env.EVENTS_DB.exec("DELETE FROM door_charges")
+      await env.EVENTS_DB.exec("DELETE FROM square_payments")
+      const canceled = (await (await post("door/charges", general)).json()) as { id: string }
+      const waiting = (await (await post("door/charges", { ...ada, email: `grace${canceledOffset}@example.com`, name: "Grace Hopper", ticketId: "general" })).json()) as { id: string }
+      await tap(canceled.id)
+      await tap(waiting.id)
+      await handleApiRequest(new Request(`https://example.com/check-in/api/door/charges/${canceled.id}`, { method: "DELETE" }), env)
+      const tappedAt = Date.now() - 120_000
+      await env.EVENTS_DB.prepare("UPDATE door_charges SET tappedAt = ? WHERE id = ?").bind(new Date(tappedAt + canceledOffset).toISOString(), canceled.id).run()
+      await env.EVENTS_DB.prepare("UPDATE door_charges SET tappedAt = ? WHERE id = ?").bind(new Date(tappedAt).toISOString(), waiting.id).run()
+      payments = [squarePayment(1500, `paid-${canceledOffset}`)]
+      await syncPayments(env)
+      expect(await env.EVENTS_DB.prepare("SELECT status FROM door_charges WHERE id = ?").bind(waiting.id).first("status")).toBe("card")
+      expect(await env.EVENTS_DB.prepare("SELECT status FROM door_charges WHERE id = ?").bind(canceled.id).first("status")).toBe("canceled")
+    }
   })
 
   it("cancels a waiting card charge when cash is confirmed", async () => {
@@ -312,6 +384,35 @@ describe("door cash in Square", () => {
     await syncPayments(env)
     expect(await rows()).toEqual([{ id: "cash-paid", amount: 1500, cash: 1 }])
     expect(await env.EVENTS_DB.prepare("SELECT paymentId FROM door_charges").first("paymentId")).toBe("cash-paid")
+  })
+
+  it("answers the laptop before the cash reaches Square", async () => {
+    const reply = heldReply()
+    network.use(http.post("https://connect.squareup.com/v2/payments", async () => {
+      await reply.released
+      return HttpResponse.json({ payment: { id: "cash-slow" } })
+    }))
+    const ctx = createExecutionContext()
+    const response = await handleApiRequest(postRequest("door/settle", { ...ada, id: "slow", ticketId: "general", method: "cash" }), env, ctx)
+    expect(response.status).toBe(201)
+    expect(await rows()).toEqual([{ id: "unsent:slow", amount: 1500, cash: 1 }])
+    reply.release()
+    await waitOnExecutionContext(ctx)
+    expect(await rows()).toEqual([{ id: "cash-slow", amount: 1500, cash: 1 }])
+  })
+
+  it("checks the person in and keeps the cash queued when sending it fails before reaching Square", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {})
+    const prepare = env.EVENTS_DB.prepare.bind(env.EVENTS_DB)
+    const failing = vi.spyOn(env.EVENTS_DB, "prepare").mockImplementation((sql) => {
+      if (sql === "SELECT accessToken FROM square_connection") throw new Error("D1 unavailable")
+      return prepare(sql)
+    })
+    expect((await settle("general", "cash", "queued")).status).toBe(201)
+    failing.mockRestore()
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("Door cash not sent to Square"))
+    log.mockRestore()
+    expect(await rows()).toEqual([{ id: "unsent:queued", amount: 1500, cash: 1 }])
   })
 
   it("counts cash once when the laptop retries after Square already has it", async () => {
@@ -415,8 +516,12 @@ describe("which session a moment belongs to", () => {
     await add("dance", "special", "2027-03-05", "20:00", "23:00")
     await add("workshop", "special", "2027-03-05", "15:00", "17:00")
     await add("tomorrow", "special", "2027-03-06", "15:00", "17:00")
+    const prepare = vi.spyOn(env.EVENTS_DB, "prepare")
     const sessions = await eventChoices(env, at("2027-03-06T05:30:00Z"))
     expect(sessions.map(({ id }) => id)).toEqual(["workshop", "dance"])
+    // One read of the events finds the session and lists the day's others.
+    expect(prepare).toHaveBeenCalledTimes(1)
+    prepare.mockRestore()
   })
 })
 
@@ -533,6 +638,21 @@ describe("the Square Terminal", () => {
     const { reader, unreachable } = (await (await post("door/charges", general)).json()) as { reader: string; unreachable?: boolean }
     expect({ reader, unreachable }).toEqual({ reader: "phone", unreachable: true })
     expect(sent).toEqual([])
+  })
+
+  it("answers the laptop before Square puts the charge on the Terminal", async () => {
+    const reply = heldReply()
+    network.use(http.post("https://connect.squareup.com/v2/orders", async ({ request }) => {
+      await reply.released
+      return HttpResponse.json({ order: { id: ((await request.json()) as { idempotency_key: string }).idempotency_key } })
+    }))
+    const ctx = createExecutionContext()
+    const response = await handleApiRequest(postRequest("door/charges", general), env, ctx)
+    expect(await response.json()).toMatchObject({ reader: "terminal" })
+    expect(sent).toEqual([])
+    reply.release()
+    await waitOnExecutionContext(ctx)
+    expect(sent).toEqual([expect.objectContaining({ amount_money: { amount: 1500, currency: "USD" } })])
   })
 
   it("asks the Terminal for a card right away and checks them in once they pay", async () => {
