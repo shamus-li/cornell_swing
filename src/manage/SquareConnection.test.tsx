@@ -20,7 +20,6 @@ it("sends the same key when an officer retries a charge whose response was lost"
   const root = createRoot(container)
   await act(async () => root.render(<SquareConnection />))
   const button = (name: string) => [...container.querySelectorAll("button")].find(element => element.textContent?.startsWith(name))!
-  await act(async () => button("Square Terminal").click())
   const amount = container.querySelector<HTMLInputElement>('input[aria-label="Amount"]')!
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(amount, "12.50")
@@ -48,7 +47,6 @@ it("starts a new sale after the Terminal says the last try at that charge alread
   const root = createRoot(container)
   await act(async () => root.render(<SquareConnection />))
   const button = (name: string) => [...container.querySelectorAll("button")].find(element => element.textContent?.startsWith(name))!
-  await act(async () => button("Square Terminal").click())
   const amount = container.querySelector<HTMLInputElement>('input[aria-label="Amount"]')!
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(amount, "12.50")

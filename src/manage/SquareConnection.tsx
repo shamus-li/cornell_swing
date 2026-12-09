@@ -27,12 +27,12 @@ function chargeNote({ amount, sentAt, status }: Charge): string {
   if (status === "IN_PROGRESS") return `Waiting for payment of ${amount} on the Terminal.`
   return Date.now() - sentAt > PICKUP_MS ? "The Terminal hasn’t shown the charge. Check that it’s on and online." : `Sending ${amount} to the Terminal…`
 }
-// Whether the Terminal answered the site's last ping, in short for the row and in full in the open panel.
-function healthNote(health: TerminalHealth, full = false): string {
-  if (health.state === "ready") return ["Ready", health.battery !== null && `Battery ${health.battery}%`, health.charging && "Charging"].filter(Boolean).join(" · ")
-  if (health.state === "checking") return "Checking…"
-  if (health.state === "unknown") return full ? "Square couldn’t be reached to check the Terminal." : "Couldn’t check"
-  return full ? "Not responding. Check that it’s on and online." : "Not responding"
+// Whether the Terminal answered the site's last ping.
+function healthNote(health: TerminalHealth): string {
+  if (health.state === "ready") return ["Terminal ready", health.battery !== null && `Battery ${health.battery}%`, health.charging && "Charging"].filter(Boolean).join(" · ")
+  if (health.state === "checking") return "Checking the Terminal…"
+  if (health.state === "unknown") return "Square couldn’t be reached to check the Terminal."
+  return "The Terminal isn’t responding. Check that it’s on and online."
 }
 const time = (iso: string) => new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
 
@@ -40,7 +40,6 @@ const time = (iso: string) => new Date(iso).toLocaleTimeString("en-US", { hour: 
 export function SquareConnection() {
   const { data, setData, error, setError } = useApi<SquareFeed>("/square", "Square could not be loaded.")
   const [busy, setBusy] = useState(false)
-  const [open, setOpen] = useState(false)
   const [amount, setAmount] = useState("")
   const [item, setItem] = useState("")
   const [charge, setCharge] = useState<Charge | null>(null)
@@ -119,8 +118,6 @@ export function SquareConnection() {
   }
 
   const terminal = data?.terminal
-  const summary = terminal === "paired" ? (data!.reader === "phone" ? "Paired · card payments go to the iPhone" : health ? healthNote(health) : "Paired")
-    : terminal ? "Waiting for the code on the Terminal" : "Not paired"
 
   return <section className="sheet-connection" aria-labelledby="square-title">
     <h2 id="square-title">Square</h2>
@@ -134,43 +131,36 @@ export function SquareConnection() {
       <p className="event-note">Connected to {data.square}</p>
       <div className="finance-actions"><ConfirmButton confirmLabel="Confirm disconnect" busyLabel="Disconnecting…" onConfirm={disconnect}>Disconnect</ConfirmButton></div>
       <div className="manage-list">
-        {!open
-          ? <Button variant="ghost" className="event-row-button" onClick={() => setOpen(true)}>
-              <span className="event-row-text"><strong>Square Terminal</strong><span className="event-muted">{summary}</span></span>
-            </Button>
-          : <div className="normal-event-edit" role="group" aria-label="Square Terminal">
-              <div className="normal-event-fields">
-                <strong>Square Terminal</strong>
-                {terminal === null && <p className="event-note">Sign out on the Terminal first, then pair it here.</p>}
-                {terminal && terminal !== "paired" && <div role="status"><p className="event-note">On the Terminal’s sign-in screen, choose Device Code and enter this code by {time(terminal.pairBy)}.</p><p className="event-stat">{terminal.code}</p></div>}
-                {terminal === "paired" && <>
-                  {health && <p className={health.state === "not responding" ? "event-error" : "event-note"} role="status">{healthNote(health, true)}</p>}
-                  <div className="editor-row"><span id="square-reader">Payments</span>
-                    <div><ToggleChoice variant="segmented" aria-labelledby="square-reader" value={data.reader} disabled={busy} onValueChange={reader => void change("/square/reader", { method: "PUT", body: JSON.stringify({ reader: reader as CardReader }) })}>
-                      <ToggleGroupItem value="terminal">Square Terminal</ToggleGroupItem>
-                      <ToggleGroupItem value="phone">iPhone</ToggleGroupItem>
-                    </ToggleChoice></div>
-                  </div>
-                  {data.reader === "terminal" && <p className="event-note">If the Terminal can’t be reached, card payments go to the iPhone.</p>}
-                  <form id="terminal-charge" className="contents" onSubmit={event => void sendCharge(event)}>
-                    <div className="editor-row"><span>Amount</span><PriceInput label="Amount" placeholder="0" disabled={busy || charging} value={amount} onChange={setAmount} /></div>
-                    <label className="editor-row"><span>Item</span><Input maxLength={100} placeholder="Optional" disabled={busy || charging} value={item} onChange={e => setItem(e.target.value)} /></label>
-                  </form>
-                </>}
+        <div className="normal-event-edit" role="group" aria-label="Square Terminal">
+          <div className="normal-event-fields">
+            {terminal === null && <p className="event-note">Sign out on the Terminal first, then pair it here.</p>}
+            {terminal && terminal !== "paired" && <div role="status"><p className="event-note">On the Terminal’s sign-in screen, choose Device Code and enter this code by {time(terminal.pairBy)}.</p><p className="event-stat">{terminal.code}</p></div>}
+            {terminal === "paired" && <>
+              {health && <p className={health.state === "not responding" ? "event-error" : "event-note"} role="status">{healthNote(health)}</p>}
+              <div className="editor-row"><span id="square-reader">Payments</span>
+                <div><ToggleChoice variant="segmented" aria-labelledby="square-reader" value={data.reader} disabled={busy} onValueChange={reader => void change("/square/reader", { method: "PUT", body: JSON.stringify({ reader: reader as CardReader }) })}>
+                  <ToggleGroupItem value="terminal">Square Terminal</ToggleGroupItem>
+                  <ToggleGroupItem value="phone">iPhone</ToggleGroupItem>
+                </ToggleChoice></div>
               </div>
-              <div className="normal-event-actions">
-                {terminal === null && <Button disabled={busy} onClick={() => void change("/square/terminal", { method: "POST" })}>{busy ? "Getting a code…" : "Pair Terminal"}</Button>}
-                {terminal === "paired" && (charging
-                  ? <Button variant="outline" disabled={charge.status === "CANCEL_REQUESTED"} onClick={() => void cancelCharge()}>Cancel charge</Button>
-                  : <Button type="submit" form="terminal-charge" disabled={busy || !Number(amount)}>{busy ? "Sending…" : Number(amount) ? `Charge ${formatDollars(Number(amount))}` : "Charge"}</Button>)}
-                {terminal && terminal !== "paired"
-                  ? <Button variant="outline" disabled={busy} onClick={() => void change("/square/terminal", { method: "DELETE" })}>Cancel pairing</Button>
-                  : <Button variant="ghost" onClick={() => setOpen(false)}>Done</Button>}
-                {terminal === "paired" && <span className="ml-auto"><ConfirmButton confirmLabel="Confirm unpair" busyLabel="Unpairing…" onConfirm={() => change("/square/terminal", { method: "DELETE" })}>Unpair Terminal</ConfirmButton></span>}
-              </div>
-              {/* Below the buttons, so they stay put when it appears. */}
-              {charge && <p className="event-note mt-3" role="status">{chargeNote(charge)}</p>}
-            </div>}
+              {data.reader === "terminal" && <p className="event-note">If the Terminal can’t be reached, card payments go to the iPhone.</p>}
+              <form id="terminal-charge" className="contents" onSubmit={event => void sendCharge(event)}>
+                <div className="editor-row"><span>Amount</span><PriceInput label="Amount" placeholder="0" disabled={busy || charging} value={amount} onChange={setAmount} /></div>
+                <label className="editor-row"><span>Item</span><Input maxLength={100} placeholder="Optional" disabled={busy || charging} value={item} onChange={e => setItem(e.target.value)} /></label>
+              </form>
+            </>}
+          </div>
+          <div className="normal-event-actions">
+            {terminal === null && <Button disabled={busy} onClick={() => void change("/square/terminal", { method: "POST" })}>{busy ? "Getting a code…" : "Pair Terminal"}</Button>}
+            {terminal === "paired" && (charging
+              ? <Button variant="outline" disabled={charge.status === "CANCEL_REQUESTED"} onClick={() => void cancelCharge()}>Cancel charge</Button>
+              : <Button type="submit" form="terminal-charge" disabled={busy || !Number(amount)}>{busy ? "Sending…" : Number(amount) ? `Charge ${formatDollars(Number(amount))}` : "Charge"}</Button>)}
+            {terminal && terminal !== "paired" && <Button variant="outline" disabled={busy} onClick={() => void change("/square/terminal", { method: "DELETE" })}>Cancel pairing</Button>}
+            {terminal === "paired" && <span className="ml-auto"><ConfirmButton confirmLabel="Confirm unpair" busyLabel="Unpairing…" onConfirm={() => change("/square/terminal", { method: "DELETE" })}>Unpair Terminal</ConfirmButton></span>}
+          </div>
+          {/* Below the buttons, so they stay put when it appears. */}
+          {charge && <p className="event-note mt-3" role="status">{chargeNote(charge)}</p>}
+        </div>
       </div>
     </>}
   </section>
