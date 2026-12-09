@@ -521,7 +521,7 @@ export default function App() {
         </FloatingField>
 
         <Button size="lg" className="w-full" type="submit" disabled={isSubmitting}>
-          {isSubmitting ? "Checking in…" : "Check in"}
+          {isSubmitting ? "Checking in…" : "Next"}
         </Button>
 
         <p className="text-destructive text-base" role="alert">
