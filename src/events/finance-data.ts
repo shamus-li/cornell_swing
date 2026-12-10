@@ -12,7 +12,7 @@ import { withFilingLock } from './square'
 // payment, checked row by row against the latest CampusGroups transactions export.
 export const campusGroupsTransactionsKey = 'finance:campusgroups:v1'
 type StoredExport = { uploadedAt: string; rows: CampusGroupsRow[] }
-type Payment = { id: string; paidAt: string; amount: number; fee: number; cash: number; note: string; eventId: string | null; title: string | null }
+type Payment = { id: string; paidAt: string; amount: number; fee: number; cash: number; note: string; eventId: string | null; title: string | null; attendee: string | null; ticketName: string | null }
 type EventRow = { id: string; title: string; date: string }
 type SheetRow = { index: number; date: string; amount: number; account: string; description: string; siteRow: boolean; eventId: string }
 
@@ -101,7 +101,7 @@ export function buildTransactions(rows: SheetRow[], payments: Payment[], stored:
     }
   })
   const fromSquare = payments.filter(payment => payment.amount).map((payment): Transaction => ({
-    id: payment.id, date: dateKeyInTimeZone(Date.parse(payment.paidAt), 'America/New_York'), description: payment.note || (payment.cash ? 'Cash sale' : 'Card sale'), account: payment.cash ? 'Cash' : 'Square', eventId: payment.eventId, eventName: payment.title, amount: payment.amount / 100, fee: payment.fee / 100, status: null,
+    id: payment.id, date: dateKeyInTimeZone(Date.parse(payment.paidAt), 'America/New_York'), description: payment.attendee ? `${payment.attendee} · ${payment.ticketName}` : payment.note || (payment.cash ? 'Cash sale' : 'Card sale'), account: payment.cash ? 'Cash' : 'Square', eventId: payment.eventId, eventName: payment.title, amount: payment.amount / 100, fee: payment.fee / 100, status: null,
   }))
   const fromExport = unpaired.map((row): Transaction => ({ id: `campusgroups-${row.index}`, date: row.date, description: row.item, account: row.account, eventId: null, eventName: null, amount: row.amount, fee: 0, status: 'only-campusgroups' }))
   return [...fromSheet, ...fromSquare, ...fromExport].sort((a, b) => b.date.localeCompare(a.date))
@@ -137,7 +137,7 @@ async function cached<T>(env: Env, fresh: boolean, key: string, read: () => Prom
 // The tabs Finances and event pages use, read together so they share one saved copy.
 function readBalanceSheet(env: Env, fresh: boolean) {
   const [first, second] = fiscalYear(todayInNewYork()).split('-')
-  const tabs = [TRANSACTIONS, `'20${first}-20${second} Synopsis'!A2:E8`, "'Quick Cash Calculation Tool'!C11"]
+  const tabs = [TRANSACTIONS, `'20${first}-20${second} Synopsis'!A2:E8`]
   return cached(env, fresh, `finance:sheet:v3:${first}`, () => fetchBalanceSheet(env, tabs))
 }
 
@@ -146,14 +146,15 @@ async function fetchBalanceSheet(env: Env, tabs: string[]): Promise<unknown[][][
   return valueRanges.map(range => range.values ?? [])
 }
 
-const readPayments = async (env: Env, where = '', ...bind: string[]) => (await env.EVENTS_DB.prepare(`SELECT p.id, p.paidAt, p.amount, p.fee, p.cash, p.note, p.eventId, e.title FROM square_payments p LEFT JOIN events e ON e.id = p.eventId ${where}`).bind(...bind).all<Payment>()).results
+// A door sale is described by who bought which ticket.
+const readPayments = async (env: Env, where = '', ...bind: string[]) => (await env.EVENTS_DB.prepare(`SELECT p.id, p.paidAt, p.amount, p.fee, p.cash, p.note, p.eventId, e.title, json_extract(c.attendee, '$.name') AS attendee, c.ticketName FROM square_payments p LEFT JOIN events e ON e.id = p.eventId LEFT JOIN door_charges c ON p.id IN (c.paymentId, 'unsent:' || c.id) ${where}`).bind(...bind).all<Payment>()).results
 const readEvents = async (env: Env) => (await env.EVENTS_DB.prepare("SELECT id, title, date FROM events WHERE kind = 'special'").all<EventRow>()).results
 const TRANSACTIONS = "'Transaction History'!A2:I"
 
 export async function financeOverview(env: Env, fresh = false): Promise<FinanceOverview> {
   const year = fiscalYear(todayInNewYork())
   const second = year.split('-')[1]
-  const [[history, synopsis, count], payments, events, stored] = await Promise.all([readBalanceSheet(env, fresh), readPayments(env), readEvents(env), env.MEMBER_CACHE.get<StoredExport>(campusGroupsTransactionsKey, 'json')])
+  const [[history, synopsis], payments, events, stored] = await Promise.all([readBalanceSheet(env, fresh), readPayments(env), readEvents(env), env.MEMBER_CACHE.get<StoredExport>(campusGroupsTransactionsKey, 'json')])
   const rows = parseSheetRows(history)
   const inYear = (date: string) => date && fiscalYear(date) === year
   const exportTotal = (account: string) => round((stored?.rows ?? []).filter(row => cornellAccount(row.source) === account && row.source.includes(`FY${second}`) && !/rejected/i.test(row.paymentStatus)).reduce((sum, row) => sum + (Number(row.amount) || 0), 0))
@@ -164,7 +165,6 @@ export async function financeOverview(env: Env, fresh = false): Promise<FinanceO
     const [start, moneyIn, moneyOut, balance] = [row[1], row[2], row[3], row[4]].map(value => Number(value) || 0)
     if (!name || name === 'Totals' || (name === 'Venmo' && !balance)) return []
     const check = name === 'GPSA' || name === 'Outside Funding' ? (stored ? { source: 'CampusGroups', difference: round(exportTotal(name) - balance) } : null)
-      : name === 'Cash' ? { source: 'Last count', difference: round(Number(count[0]?.[0] ?? 0) - balance) }
       : name === 'Square' ? { source: 'Square sales', difference: round(squareSales - filedSquare) } : null
     return [{ name: name === 'Square' ? 'Square Checking' : name === 'Cash' ? 'Cash box' : name, start, moneyIn, moneyOut: Math.abs(moneyOut), balance, check }]
   })

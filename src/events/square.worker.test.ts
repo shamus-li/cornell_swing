@@ -176,7 +176,7 @@ describe('Square feed', () => {
     const overview = await (await manage('/finance')).json() as FinanceOverview
     expect(overview.accounts).toEqual([
       { name: 'GPSA', start: 0, moneyIn: 3500, moneyOut: 950, balance: 2550, check: null },
-      { name: 'Cash box', start: 989, moneyIn: 225, moneyOut: 0, balance: 1214, check: { source: 'Last count', difference: 0.78 } },
+      { name: 'Cash box', start: 989, moneyIn: 225, moneyOut: 0, balance: 1214, check: null },
     ])
     expect(overview.transactions.find(item => item.id === 'cash-1')).toMatchObject({ eventId: 'haunt', eventName: 'The Lindy Haunt 👻', amount: 10, account: 'Cash' })
     expect(overview.transactions.some(item => item.description === 'Square Profits')).toBe(false)

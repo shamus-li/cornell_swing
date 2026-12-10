@@ -77,9 +77,9 @@ const row = (id: string, date: string, description: string, account: string, amo
 const sweater = (id: string, date: string, description: string, account: string, amount: number, fee = 0) => row(id, date, description, account, amount, "Sweater Weather Swing", account === "GPSA" ? "after-export" : null, fee, "mock-special-1")
 const sweaterRows = [
   sweater("s1", daysFromToday(-1), "Card sale", "Square", 15, 0.54),
-  sweater("s2", daysFromToday(-1), "Card sale", "Square", 10, 0.41),
-  sweater("s3", daysFromToday(-1), "Cash sale", "Cash", 10),
-  sweater("s4", daysFromToday(-1), "Cash sale", "Cash", 15),
+  sweater("s2", daysFromToday(-1), "Maya Rivera · Student", "Square", 10, 0.41),
+  sweater("s3", daysFromToday(-1), "Ben Kim · General", "Cash", 15),
+  sweater("s4", daysFromToday(-1), "Ruby Lin · General", "Cash", 5),
   sweater("sheet-0", "2026-10-26", "Live band", "GPSA", -550),
 ]
 
@@ -88,7 +88,7 @@ export const finance: FinanceOverview = {
     { name: "GPSA", start: 0, moneyIn: 3000, moneyOut: 950, balance: 2050, check: { source: "CampusGroups", difference: 550 } },
     { name: "Outside Funding", start: 0, moneyIn: 200, moneyOut: 0, balance: 200, check: { source: "CampusGroups", difference: 0 } },
     { name: "Square Checking", start: 1100, moneyIn: 150, moneyOut: 0, balance: 1250, check: { source: "Square sales", difference: 0 } },
-    { name: "Cash box", start: 1000, moneyIn: 225, moneyOut: 0, balance: 1225, check: { source: "Last count", difference: 0.75 } },
+    { name: "Cash box", start: 1000, moneyIn: 225, moneyOut: 0, balance: 1225, check: null },
   ],
   events: [
     { id: "mock-special-1", name: "Sweater Weather Swing", date: "2026-11-13", earned: 0, spent: 550, grant: 550 },

@@ -33,10 +33,11 @@ it("explains a gap with CampusGroups row by row", () => {
 })
 
 it("replaces the site's batched rows with each payment and links rows to events", () => {
-  const list = buildTransactions(rows, [{ id: "p1", paidAt: "2026-10-17T23:30:00Z", amount: 1000, fee: 41, cash: 0, note: "", eventId: "haunt", title: "The Lindy Haunt 👻" }, { id: "refunded", paidAt: "2026-11-03T14:00:00Z", amount: 0, fee: 0, cash: 1, note: "", eventId: null, title: null }], null, events)
+  const list = buildTransactions(rows, [{ id: "p1", paidAt: "2026-10-17T23:30:00Z", amount: 1000, fee: 41, cash: 0, note: "", eventId: "haunt", title: "The Lindy Haunt 👻", attendee: null, ticketName: null }, { id: "door", paidAt: "2026-10-17T23:40:00Z", amount: 500, fee: 0, cash: 1, note: "Door cash: General", eventId: "haunt", title: "The Lindy Haunt 👻", attendee: "Maya Chen", ticketName: "General" }, { id: "refunded", paidAt: "2026-11-03T14:00:00Z", amount: 0, fee: 0, cash: 1, note: "", eventId: null, title: null, attendee: null, ticketName: null }], null, events)
   expect(list.some(item => item.description === "Square Profits")).toBe(false)
   expect(list.some(item => item.id === "refunded")).toBe(false)
   expect(list.find(item => item.id === "p1")).toMatchObject({ date: "2026-10-17", amount: 10, fee: 0.41, account: "Square", description: "Card sale" })
+  expect(list.find(item => item.id === "door")?.description).toBe("Maya Chen · General")
   expect(list.find(item => item.description === "Venmo Profits")?.eventId).toBe("haunt")
   expect(list.find(item => item.description === "Gaby Cook Instructor Fee")?.eventId).toBe("old")
 })
