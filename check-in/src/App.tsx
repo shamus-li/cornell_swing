@@ -110,7 +110,6 @@ export default function App() {
       ? { name: "confirmation", message: "Checked in!", next: null }
       : { name: "form" },
   )
-  const [cardWaiting, setCardWaiting] = useState(false)
   // Null until the day's events have loaded.
   const [choices, setChoices] = useState<EventChoice[] | null>(null)
   // Stays chosen from one attendee to the next; reloading the page asks again.
@@ -302,9 +301,8 @@ export default function App() {
   }
 
   // A half-filled form clears itself after 90 seconds without a touch, keypress, or scroll, so the next
-  // person at the kiosk never sees it. Waivers take longer to read and sign, often on a phone, and a
-  // card can take a while at the reader, so those screens stay until they end.
-  const timesOut = (screen.name === "form" && !isIdle) || (screen.name === "payment" && !cardWaiting)
+  // person at the kiosk never sees it. Waivers and payments stay until they end.
+  const timesOut = screen.name === "form" && !isIdle
   useEffect(() => {
     if (!timesOut) return
     const events = ["pointerdown", "keydown", "input", "scroll"]
@@ -344,7 +342,6 @@ export default function App() {
         tickets={screen.tickets}
         onPaid={(next) => setScreen({ name: "confirmation", message: checkedIn(screen.attendee), next })}
         onLeave={resetForm}
-        onCardWaiting={setCardWaiting}
       />
     )
   }

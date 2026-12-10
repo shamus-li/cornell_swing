@@ -15,7 +15,7 @@ type SettleMethod = "cash" | "free" | "waived"
 type Card = { reader: "phone"; unreachable?: boolean } | { reader: "terminal"; ahead: number; onReader: boolean; canceling: boolean }
 
 // Shown when an event has tickets to buy. The check-in is recorded once the ticket is paid for.
-export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave, onCardWaiting }: { attendee: Attendee; eventId: string | null; event: string; tickets: DoorTicket[]; onPaid: (next: NextSteps | null) => void; onLeave: () => void; onCardWaiting: (waiting: boolean) => void }) {
+export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: { attendee: Attendee; eventId: string | null; event: string; tickets: DoorTicket[]; onPaid: (next: NextSteps | null) => void; onLeave: () => void }) {
   // With one ticket type there is nothing to pick.
   const [ticket, setTicket] = useState<DoorTicket | null>(tickets.length === 1 ? tickets[0] : null)
   const [method, setMethod] = useState<"card" | "cash" | null>(null)
@@ -29,12 +29,6 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave, on
   const [failed, setFailed] = useState(false)
   // Sent with cash, free and volunteer check-ins, so retrying after a lost response can't record them twice.
   const settleId = useRef(crypto.randomUUID())
-
-  // Tells the kiosk a card charge is waiting, so it doesn't clear the screen while the attendee pays at the reader.
-  useEffect(() => {
-    onCardWaiting(method === "card")
-    return () => onCardWaiting(false)
-  }, [method, onCardWaiting])
 
   // Pings the Terminal while they choose, so the site knows whether it answers by the time they choose card.
   useEffect(() => {
