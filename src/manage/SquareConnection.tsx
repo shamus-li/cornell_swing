@@ -143,7 +143,6 @@ export function SquareConnection() {
                   <ToggleGroupItem value="phone">iPhone</ToggleGroupItem>
                 </ToggleChoice></div>
               </div>
-              {data.reader === "terminal" && <p className="event-note">If the Terminal can’t be reached, card payments go to the iPhone.</p>}
               <form id="terminal-charge" className="contents" onSubmit={event => void sendCharge(event)}>
                 <div className="editor-row"><span>Amount</span><PriceInput label="Amount" placeholder="0" disabled={busy || charging} value={amount} onChange={setAmount} /></div>
                 <label className="editor-row"><span>Item</span><Input maxLength={100} placeholder="Optional" disabled={busy || charging} value={item} onChange={e => setItem(e.target.value)} /></label>
