@@ -178,19 +178,17 @@ h3:not([data-slot]) {
 
 .hero-carousel-dots {
   position: absolute;
-  left: 6px;
+  left: 11px;
   bottom: 6px;
   z-index: 1;
   display: flex;
   align-items: center;
 }
 
-/* A 24px tap target around each small dot. */
+/* Tap areas are 24px tall and meet between dots, which sit 6px apart. */
 .hero-carousel-dot {
-  width: 24px;
-  height: 24px;
   margin: 0;
-  padding: 0;
+  padding: 8px 3px;
   display: grid;
   place-items: center;
   appearance: none;
