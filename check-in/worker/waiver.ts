@@ -113,6 +113,8 @@ export async function loadWaiverForm(): Promise<WaiverForm> {
   const endpoint = html.match(/\/survey_submission_endpoint\?[^`"'\s]+/)?.[0]
   const waiver = blocks.map(tidyBlock).filter((block) => block.runs.length > 0)
   if (!endpoint || !hidden._csrf || waiver.length === 0 || !Object.values(FIELDS).every((name) => fieldNames.has(name))) {
+    // CampusGroups sometimes answers with a blank page, which is an outage and not a changed form.
+    if (!title.trim()) throw new Error("CampusGroups sent a blank waiver page")
     const missing = [
       ...(endpoint ? [] : ["submission endpoint"]),
       ...(hidden._csrf ? [] : ["_csrf"]),

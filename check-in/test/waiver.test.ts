@@ -13,7 +13,7 @@ import { network } from "./network"
 
 const SIGNER = { name: "Nora Murphy", email: "nora@example.com", phone: "6075550100", signature: "Nora Murphy" }
 
-const FORM_HTML = `<html><body>
+const FORM_HTML = `<html><head><title>Form - NON-Cornell PARTICIPANT WAIVERS</title></head><body>
 <div class="page_intro"><style>.x{}</style><p><b>Assumption &amp; Risk</b></p><p><b>WARNINGS</b>: I agree to the &ldquo;Event&rdquo; <b><i>terms</i></b>.<br>I am fit.</p><ul><li>I am of age.</li></ul></div>
 <form id="survey" method="post" action="https://cornell.campusgroups.com/survey">
   <input type="hidden" name="_csrf" value="token" />
@@ -202,8 +202,11 @@ describe("participant waiver", () => {
     expect(withoutEmoji("Swing 2026 #1")).toBe("Swing 2026 #1")
   })
 
-  it("tells the kiosk to have the attendee sign on their phone when CampusGroups is down", async () => {
-    network.use(http.get("https://cornell.campusgroups.com/RMI/survey", () => new HttpResponse(null, { status: 502 })))
+  it.each([
+    ["is down", 502],
+    ["sends a blank page", 200],
+  ])("tells the kiosk to have the attendee sign on their phone when CampusGroups %s", async (_, status) => {
+    network.use(http.get("https://cornell.campusgroups.com/RMI/survey", () => new HttpResponse(null, { status })))
 
     const loaded = await handleApiRequest(waiverRequest(), env)
     const signed = await callApi(waiverRequest({
