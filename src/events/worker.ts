@@ -131,6 +131,9 @@ function calendar(event: EventRecord, origin: string): string {
   }).join('\r\n') + '\r\n'
 }
 
+// Link previews need full image addresses, and the build writes them relative to the site.
+const absolute = (url: URL) => ({ element: (element: Element) => { element.setAttribute('content', new URL(element.getAttribute('content') ?? '', url).href) } })
+
 // One event's shareable page, with its details in the tags social sites read for link previews. A slug the event
 // used to have redirects to its current one, so links already shared keep working.
 async function eventPage(request: Request, env: Env, url: URL, slug: string): Promise<Response> {
@@ -147,7 +150,6 @@ async function eventPage(request: Request, env: Env, url: URL, slug: string): Pr
   const when = event.date ? formatEventDate(event.date, { weekday: 'long', month: 'long', day: 'numeric' }) : ''
   const summary = [when, event.kind === 'normal' ? formatLessonSchedule(event).join(', ') : event.startTime && formatEventTime(event), formatEventLocation(event)].filter(Boolean).join(' · ')
   const address = new URL(`/events/${event.slug}`, url).href
-  const absolute = { element: (element: Element) => { element.setAttribute('content', new URL(element.getAttribute('content') ?? '', url).href) } }
   const content = (value: string) => ({ element: (element: Element) => { element.setAttribute('content', value) } })
   return new HTMLRewriter()
     .on('title', { element: element => { element.setInnerContent(`${event.title} · Swing Syndicate at Cornell`) } })
@@ -155,8 +157,8 @@ async function eventPage(request: Request, env: Env, url: URL, slug: string): Pr
     .on('meta[property="og:title"]', content(event.title))
     .on('meta[property="og:description"]', content(summary))
     .on('meta[property="og:url"]', content(address))
-    .on('meta[property="og:image"]', absolute)
-    .on('meta[name="twitter:image"]', absolute)
+    .on('meta[property="og:image"]', absolute(url))
+    .on('meta[name="twitter:image"]', absolute(url))
     .on('link[rel="canonical"]', { element: element => { element.setAttribute('href', address) } })
     .on('#root', { element: element => { element.setInnerContent(renderToString(createElement(EventPage, { event, today })), { html: true }) } })
     .on('#event-data', { element: element => { element.setInnerContent(JSON.stringify({ event, today }).replaceAll('<', '\\u003c'), { html: true }) } })
@@ -435,7 +437,13 @@ app.get('/events', async c => {
   const listings: DanceSnapshot = { events: loaded?.[0] ?? [], outside: loaded?.[1] ?? [], today, unavailable: loaded === null }
   const html = renderToString(createElement(DancesPage, listings))
   const snapshot = JSON.stringify(listings).replaceAll('<', '\\u003c')
-  return new HTMLRewriter().on('#root', { element: element => { element.setInnerContent(html, { html: true }) } }).on('#dances-data', { element: element => { element.setInnerContent(snapshot, { html: true }) } }).transform(response)
+  return new HTMLRewriter().on('meta[property="og:image"]', absolute(url)).on('meta[name="twitter:image"]', absolute(url)).on('#root', { element: element => { element.setInnerContent(html, { html: true }) } }).on('#dances-data', { element: element => { element.setInnerContent(snapshot, { html: true }) } }).transform(response)
+})
+app.get('/sitemap.xml', async c => {
+  const url = new URL(c.req.url)
+  const paths = ['/', '/events', ...(await cachedEvents(c.env, url)).filter(event => event.slug).map(event => `/events/${event.slug}`)]
+  const entries = paths.map(path => `  <url><loc>${new URL(path, url).href}</loc></url>`).join('\n')
+  return new Response(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries}\n</urlset>\n`, { headers: { 'Content-Type': 'application/xml' } })
 })
 app.get('/events/:slug', c => eventPage(c.req.raw, c.env, new URL(c.req.url), c.req.param('slug')))
 app.get('/', async c => {

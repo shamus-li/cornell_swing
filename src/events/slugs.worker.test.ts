@@ -44,6 +44,17 @@ it('sends unknown and unpublished events to the events list', async () => {
   for (const slug of ['secret-draft', 'no-such-event']) expect((await visit(slug)).headers.get('location')).toBe(`${origin}/events`)
 })
 
+it('lists the public pages and published events in the sitemap', async () => {
+  await add('s', 'special', 'Sitemap Social', '2099-12-02')
+  await add('u', 'special', 'Sitemap Draft', '2099-12-03', 0)
+  await caches.open('events-2').then(cache => cache.delete(`${origin}/api/events`))
+  const response = await worker.fetch(new Request(`${origin}/sitemap.xml`), env)
+  expect(response.headers.get('content-type')).toBe('application/xml')
+  const sitemap = await response.text()
+  for (const path of ['/', '/events', '/events/sitemap-social']) expect(sitemap).toContain(`<loc>${origin}${path}</loc>`)
+  expect(sitemap).not.toContain('sitemap-draft')
+})
+
 it('picks another slug when a concurrent save takes the free one first', async () => {
   await env.EVENTS_DB.prepare("INSERT INTO events (id, kind, title, date, startTime, endTime, location, published, updatedAt) VALUES ('g', 'special', 'Snowball', '2099-12-05', '18:15', '22:00', 'Willard Straight Hall', 1, '')").run()
   let raced = false

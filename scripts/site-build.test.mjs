@@ -58,10 +58,7 @@ test("prerendered photos, social previews, scripts, styles, and fonts all refere
   }
 })
 
-test("search discovery includes only the public homepage and the kiosk is marked noindex", async () => {
-  const sitemap = await readFile(new URL("../dist/sitemap.xml", import.meta.url), "utf8")
-  const xml = new JSDOM(sitemap, { contentType: "application/xml" }).window.document
-  assert.deepEqual(Array.from(xml.querySelectorAll("loc"), (node) => node.textContent), [canonical])
+test("crawlers find the sitemap, and the manager and kiosk are marked noindex", async () => {
   const robots = await readFile(new URL("../dist/robots.txt", import.meta.url), "utf8")
   assert.match(robots, /^Disallow: \/check-in\s*$/m)
   assert.doesNotMatch(robots, /^Disallow: \/\s*$/m)
