@@ -138,9 +138,9 @@ const absolute = (url: URL) => ({ element: (element: Element) => { element.setAt
 // used to have redirects to its current one, so links already shared keep working.
 async function eventPage(request: Request, env: Env, url: URL, slug: string): Promise<Response> {
   const row = await env.EVENTS_DB.prepare(`SELECT events.* FROM event_slugs JOIN events ON events.id = eventId WHERE event_slugs.slug = ? AND ${SHOWN_ON_SITE}`).bind(slug, siteFrom()).first<Row<EventRecord>>()
-  if (!row) return Response.redirect(new URL('/events', url), 302)
+  if (!row) return Response.redirect(new URL(`/events${url.search}`, url), 302)
   const event = fromRow(row)
-  if (event.slug !== slug) return Response.redirect(new URL(`/events/${event.slug}`, url), 301)
+  if (event.slug !== slug) return Response.redirect(new URL(`/events/${event.slug}${url.search}`, url), 301)
   const assetRequest = new Request(new URL('/events/event/', url), request)
   assetRequest.headers.delete('If-None-Match')
   assetRequest.headers.delete('If-Modified-Since')

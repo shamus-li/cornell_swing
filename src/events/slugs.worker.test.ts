@@ -37,6 +37,8 @@ it('serves a page with link preview tags, and keeps old links working after a re
   const moved = await visit('sweater-weather-swing')
   expect(moved.status).toBe(301)
   expect(moved.headers.get('location')).toBe(`${origin}/events/winter-warmer`)
+  // Demo mode is on the query, so losing it would open the real page.
+  expect((await visit('no-such-event?demo=')).headers.get('location')).toBe(`${origin}/events?demo=`)
 })
 
 it('sends unknown and unpublished events to the events list', async () => {

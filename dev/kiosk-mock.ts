@@ -1,13 +1,12 @@
 import type { Member, NextSteps, WaiverBlock } from "@/lib/checkin"
 import { searchMembers } from "@/lib/member-search"
+import { demoOptions } from "@shared/demo"
 
-// Stands in for the check-in API in the browser, loaded by /check-in/?mock and /check-in/door/?mock under
-// `npm run dev`. Nothing reaches the Sheet, Notion, or CampusGroups. Add &waiver=changed to see the kiosk skip the waiver when the form
-// changed, &waiver=down for the sign-on-your-phone fallback when CampusGroups is down, or
-// &waiver=refuses for that fallback after signing. Add &priced for an event with tickets to buy, or
-// &events for a day with several events to choose from. Add &terminal to pay by card on the Square Terminal, where one
-// person is ahead for a few seconds and the Terminal then shows the charge until Pay another way. Add &declined too and
-// the Terminal lets the charge go unpaid a few seconds after showing it.
+// The check-in API on sample data, for demo mode. The options after ?demo= choose what happens: "priced" is an event with
+// tickets to buy and "events" a day with several events. "terminal" takes cards on the Square Terminal, where one person is
+// ahead for a few seconds and the Terminal then shows the charge until Pay another way. With "declined" the Terminal lets the
+// charge go unpaid, and with "unreachable" it doesn't answer, so card charges go to the iPhone. "waiver-changed" skips the
+// waiver because its form changed, "waiver-down" gives the sign-on-your-phone fallback, and "waiver-refuses" gives it after signing.
 // Jeff Bishop still needs the General Risk waiver and Ada Lovelace has signed it.
 
 const MEMBERS: Member[] = [
@@ -83,12 +82,12 @@ const WAIVER_BLOCKS: WaiverBlock[] = [
 ]
 
 const checkedIn = new Set<string>()
-const priced = new URLSearchParams(window.location.search).has("priced")
-const justPaid = new URLSearchParams(window.location.search).has("paid") ? ["Ada"] : []
-const terminal = new URLSearchParams(window.location.search).has("terminal")
-// With &unreachable, the Terminal doesn't answer its ping, so card charges go to the iPhone.
-const unreachable = terminal && new URLSearchParams(window.location.search).has("unreachable")
-const declined = new URLSearchParams(window.location.search).has("declined")
+const options = demoOptions()
+const priced = options.includes("priced")
+const justPaid: string[] = []
+const terminal = options.includes("terminal")
+const unreachable = options.includes("unreachable")
+const declined = options.includes("declined")
 // How many times the laptop has asked about each Terminal charge, and the ones it asked to cancel.
 const terminalPolls = new Map<string, number>()
 const terminalCanceling = new Set<string>()
@@ -100,8 +99,7 @@ const doorCharges = new Map<string, { id: string; body: Record<string, string>; 
   ["mock-a", { id: "mock-a", body: { name: "Maya Rivera" }, ticketName: "Student", amount: 1000, createdAt: new Date().toISOString(), verifying: false }],
   ["mock-b", { id: "mock-b", body: { name: "Ben Kim" }, ticketName: "General", amount: 1500, createdAt: new Date().toISOString(), verifying: false }],
 ])
-const waiverMode = new URLSearchParams(window.location.search).get("waiver")
-const MOCK_EVENTS = new URLSearchParams(window.location.search).has("events")
+const MOCK_EVENTS = options.includes("events")
   ? [
       { id: "workshop", title: "Balboa Workshop", time: "3:00–5:00 PM" },
       { id: "lesson", title: "Monday Night Swing", time: "8:00–10:00 PM" },
@@ -118,7 +116,7 @@ function nextSteps(email: string, affiliation: string): NextSteps {
   return { waiver: person?.generalRisk ? null : "cornell", joinCampusGroups: !person?.member }
 }
 
-async function respond(url: string, init: RequestInit = {}): Promise<Response> {
+export async function respondKiosk(url: string, init: RequestInit = {}): Promise<Response> {
   const [path, query] = url.split("?")
   const chosen = MOCK_EVENTS.find((event) => event.id === new URLSearchParams(query).get("event")) ?? MOCK_EVENTS[0]
   const body = typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, string>) : {}
@@ -160,8 +158,9 @@ async function respond(url: string, init: RequestInit = {}): Promise<Response> {
     if (init.method === "DELETE") doorCharges.delete(doorCharge)
     if (path.endsWith("/tap")) doorCharges.get(doorCharge)!.verifying = true
     if (path.endsWith("/return")) {
-      if (body.ok) doorCharges.delete(doorCharge)
-      return json({ status: body.ok ? "paid" : "pending", name: "Maya" })
+      const name = doorCharges.get(doorCharge)!.body.name.split(" ")[0]
+      if (body.ok) { doorCharges.delete(doorCharge); justPaid.push(name) }
+      return json({ status: body.ok ? "paid" : "pending", name })
     }
     return json({ status: "pending" })
   }
@@ -176,21 +175,15 @@ async function respond(url: string, init: RequestInit = {}): Promise<Response> {
   }
   if (path.endsWith("api/waiver") && init.method === "POST") {
     await wait(1200)
-    if (waiverMode === "refuses") return json({ unavailable: true }, 503)
+    if (options.includes("waiver-refuses")) return json({ unavailable: true }, 503)
     return json({ message: "Waiver signed" }, 201)
   }
   if (path.endsWith("api/waiver")) {
     await wait(500)
-    if (waiverMode === "changed") return json({ formChanged: true }, 503)
-    if (waiverMode === "down") return json({ unavailable: true }, 503)
+    if (options.includes("waiver-changed")) return json({ formChanged: true }, 503)
+    if (options.includes("waiver-down")) return json({ unavailable: true }, 503)
     const today = new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric", year: "numeric" }).format(new Date())
     return json({ blocks: WAIVER_BLOCKS, eventName: MOCK_EVENTS.length > 1 ? chosen.title : `${today} Swing Dance` })
   }
   return json({ message: "Not found" }, 404)
-}
-
-const realFetch = window.fetch.bind(window)
-window.fetch = (input, init) => {
-  const path = typeof input === "string" ? input : input instanceof URL ? input.pathname : input.url
-  return path.includes("api/") ? respond(path, init) : realFetch(input, init)
 }

@@ -15,6 +15,23 @@ npm run dev
 
 `npm run dev:worker` builds the site and runs the real Worker locally with a local database. It reads secrets from `check-in/.dev.vars` and talks to the club’s real Notion and Google Sheets, so use it with care.
 
+## Demo mode
+
+Add `?demo` to any page of the live site to use it with sample data, such as [swingsyndicate.club/check-in/?demo](https://swingsyndicate.club/check-in/?demo). Every request is answered in the browser, so nothing is saved or charged. The public pages keep showing the real events, and their forms save nothing. The check-in and manager pages still ask you to sign in.
+
+Demo mode lasts until you choose Exit or close the tab. At check-in, the bar at the bottom also picks what to show, such as a paid event or a card that isn't accepted. It works under `npm run dev` too.
+
+## Inspecting the live site
+
+```sh
+npm run live
+```
+
+This checks the public pages, the sign-in on private pages, the last deploy, Square, the calendars and the RSVP sheet. It only reads, and it needs `wrangler` and `gh` to be signed in.
+
+- `npm run live -- door` lists the latest 30 door sales, without names.
+- `npm run live:watch` shows requests and errors as they happen, until you press Control-C. Errors can include people's emails.
+
 ## Tests
 
 ```sh

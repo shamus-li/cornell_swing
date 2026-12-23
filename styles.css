@@ -4,6 +4,7 @@
 @import "tailwindcss/utilities.css" layer(utilities) source(none);
 @import "./src/theme.css";
 @source "./src/components/ui/button.tsx";
+@source "./src/components/ui/demo-bar.tsx";
 @source "./src/components/ui/input.tsx";
 @source "./src/components/ui/floating-field.tsx";
 @source "./src/site/App.tsx";

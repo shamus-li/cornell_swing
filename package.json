@@ -10,6 +10,8 @@
     "test:build": "node --test scripts/site-build.test.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "live": "node scripts/live.mjs",
+    "live:watch": "wrangler tail swing-syndicate --format pretty",
     "hero:image": "node scripts/prepare-hero-image.mjs",
     "worker:types": "wrangler types worker-configuration.d.ts --config wrangler.jsonc --include-runtime false",
     "worker:check": "npm run build && wrangler deploy --dry-run --config wrangler.jsonc"
