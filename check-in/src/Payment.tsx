@@ -1,3 +1,4 @@
+import { Banknote, CreditCard } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 
 import { Button } from "@shared/components/ui/button"
@@ -8,6 +9,8 @@ import { TimedButton } from "@/TimedButton"
 
 export const formatAmount = (cents: number) => cents ? formatDollars(cents / 100) : "Free"
 const POLL_MS = 2000
+// Icons start at the same height, so they stay level when one label wraps on a phone.
+const tileClass = "h-auto flex-col justify-start gap-3 px-2 py-8 text-lg whitespace-normal"
 
 type SettleMethod = "cash" | "free" | "waived"
 // Where a card charge stands. On the Terminal, ahead counts the people paying before them, including whoever the
@@ -192,8 +195,10 @@ export function Payment({ attendee, eventId, event, tickets, onPaid, onLeave }: 
   return (
     <KioskQuestion eyebrow={price} title="Choose a payment method">
       <div className="flex flex-col gap-3">
-        <Button size="lg" disabled={busy} onClick={() => void payOnPhone(ticket)}>Card or phone</Button>
-        <Button variant="outline" size="lg" disabled={busy} onClick={() => setMethod("cash")}>Cash</Button>
+        <div className="grid grid-cols-2 gap-3">
+          <Button variant="outline" className={tileClass} disabled={busy} onClick={() => void payOnPhone(ticket)}><CreditCard className="size-8" />Debit/credit card</Button>
+          <Button variant="outline" className={tileClass} disabled={busy} onClick={() => setMethod("cash")}><Banknote className="size-8" />Cash</Button>
+        </div>
         {tickets.length > 1
           ? <Button variant="ghost" size="lg" disabled={busy} onClick={() => { settleId.current = crypto.randomUUID(); setTicket(null) }}>Choose a different ticket</Button>
           : volunteer}
